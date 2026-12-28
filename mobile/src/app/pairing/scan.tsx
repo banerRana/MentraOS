@@ -1,353 +1,361 @@
-// SelectGlassesBluetoothScreen.tsx
+import BluetoothSdk, {type Device, type DeviceModel, type ScanDiagnostic} from "@mentra/bluetooth-sdk"
+import {engine, DeviceTypes} from "@mentra/engine"
+import {useFocusEffect, useLocalSearchParams} from "expo-router"
+import {useCallback, useEffect, useMemo, useRef, useState} from "react"
+import {ActivityIndicator, Image, Platform, ScrollView, View} from "react-native"
 
-import {useEffect, useMemo, useRef, useState, useCallback} from "react"
-import {View, TouchableOpacity, ScrollView, Platform, ViewStyle, BackHandler} from "react-native"
-import {useFocusEffect} from "@react-navigation/native"
-import Icon from "react-native-vector-icons/FontAwesome"
-import {useCoreStatus} from "@/contexts/CoreStatusProvider"
-import bridge from "@/bridge/MantleBridge"
-import {MOCK_CONNECTION} from "@/consts"
-import {getGlassesImage} from "@/utils/getGlassesImage"
-import PairingDeviceInfo from "@/components/misc/PairingDeviceInfo"
-import GlobalEventEmitter from "@/utils/GlobalEventEmitter"
-import {useSearchResults, SearchResultDevice} from "@/contexts/SearchResultsContext"
-import {requestFeaturePermissions, PermissionFeatures} from "@/utils/PermissionsUtils"
+import {MentraLogoStandalone} from "@/components/brands/MentraLogoStandalone"
+import {Button, Header, Screen, Text} from "@/components/ignite"
+import GlassesTroubleshootingModal from "@/components/glasses/GlassesTroubleshootingModal"
+import {DiscoveredGlassesRow} from "@/components/pairing/DiscoveredGlassesRow"
+import {MentraLivePairingFlowHost} from "@/components/pairing/MentraLivePairingFlowHost"
+import {NimoBluetoothSetup} from "@/components/pairing/NimoBluetoothSetup"
+import {Group} from "@/components/ui/Group"
+import GlassView from "@/components/ui/GlassView"
+import {focusEffectPreventBack} from "@/contexts/NavigationHistoryContext"
+import {useAppTheme} from "@/contexts/ThemeContext"
+import {useEngineSnapshot} from "@/hooks/useEngineSnapshot"
+import {translate} from "@/i18n"
+import {useNavigationStore} from "@/stores/navigation"
 import showAlert from "@/utils/AlertUtils"
-import {router, useLocalSearchParams} from "expo-router"
-import {useAppTheme} from "@/utils/useAppTheme"
-import {Header, Screen, Text} from "@/components/ignite"
-import {PillButton} from "@/components/ignite/PillButton"
-import GlassesTroubleshootingModal from "@/components/misc/GlassesTroubleshootingModal"
-import {ThemedStyle} from "@/theme"
-import {useNavigationHistory} from "@/contexts/NavigationHistoryContext"
-import Animated, {useAnimatedStyle, useSharedValue, withDelay, withTiming} from "react-native-reanimated"
-import {SETTINGS_KEYS, useSettingsStore} from "@/stores/settings"
+import {PermissionFeatures, requestFeaturePermissions} from "@/utils/PermissionsUtils"
+import {AR99_MODEL_OPTIONS, getAr99DisplayName, getAr99ImageSource, getGlassesOpenImage} from "@/utils/getGlassesImage"
+import {isGlassesModelAllowedByDeployment} from "@/services/deployment/glassesPolicy"
 
+const normalizeProjectName = (value?: string | null) => value?.trim().toUpperCase() ?? ""
+const SUPPORTED_AR99_PROJECT_NAMES = new Set<string>(AR99_MODEL_OPTIONS.map((option) => option.projectName))
+
+const PAIRING_SCAN_TIMEOUT_MS = 15_000
+
+/** Mentra Live pairs through the Engine's flow; the other models scan here. */
 export default function SelectGlassesBluetoothScreen() {
-  const {status} = useCoreStatus()
-  const {searchResults, setSearchResults} = useSearchResults()
-  const {glassesModelName}: {glassesModelName: string} = useLocalSearchParams()
-  const {theme, themed} = useAppTheme()
-  const {goBack, push, clearHistory, replace} = useNavigationHistory()
+  const {deviceModel} = useLocalSearchParams<{deviceModel: DeviceModel}>()
+  if (deviceModel === DeviceTypes.LIVE) return <MentraLivePairingFlowHost initialPage="scan" />
+  if (Platform.OS === "ios" && deviceModel === DeviceTypes.NIMO && isGlassesModelAllowedByDeployment(deviceModel)) {
+    return <NimoBluetoothSetup />
+  }
+  return <GlassesScanScreen />
+}
+
+function GlassesScanScreen() {
+  const {deviceModel, ar99ProjectName} = useLocalSearchParams() as {deviceModel: DeviceModel; ar99ProjectName?: string}
+  const {theme} = useAppTheme()
+  const {goBack, replace, push} = useNavigationStore.getState()
   const [showTroubleshootingModal, setShowTroubleshootingModal] = useState(false)
-  // Create a ref to track the current state of searchResults
-  const searchResultsRef = useRef<SearchResultDevice[]>(searchResults)
+  const searchResults = useEngineSnapshot(engine.pairing.searchResults, (onChange) => engine.pairing.onFound(onChange))
+  const [rememberedSearchResults, setRememberedSearchResults] = useState<Device[]>(searchResults)
+  const [scanTimedOut, setScanTimedOut] = useState(false)
+  const [scanDiagnostic, setScanDiagnostic] = useState<ScanDiagnostic | null>(null)
+  const connectingRef = useRef(false)
+  const scanGenerationRef = useRef(0)
+  const [scanGeneration, setScanGeneration] = useState(0)
+  const allowedByDeployment = isGlassesModelAllowedByDeployment(deviceModel, ar99ProjectName)
 
-  const scrollViewOpacity = useSharedValue(0)
-  const scrollViewAnimatedStyle = useAnimatedStyle(() => ({
-    opacity: scrollViewOpacity.value,
-  }))
-  useEffect(() => {
-    scrollViewOpacity.value = withDelay(2000, withTiming(1, {duration: 1000}))
-  }, [])
+  const selectedDisplayName = useMemo(() => {
+    return deviceModel === DeviceTypes.AR99 ? getAr99DisplayName(ar99ProjectName) : deviceModel
+  }, [ar99ProjectName, deviceModel])
 
-  // Keep the ref updated whenever searchResults changes
-  useEffect(() => {
-    searchResultsRef.current = searchResults
-  }, [searchResults])
+  const selectedImage = useMemo(() => {
+    return deviceModel === DeviceTypes.AR99 ? getAr99ImageSource(ar99ProjectName) : getGlassesOpenImage(deviceModel)
+  }, [ar99ProjectName, deviceModel])
 
-  // Clear search results when screen comes into focus to prevent stale data
-  useFocusEffect(
-    useCallback(() => {
-      setSearchResults([])
-    }, [setSearchResults]),
+  const matchesSelectedModel = useCallback(
+    (result: Device) => {
+      if (deviceModel !== DeviceTypes.AR99) {
+        return result.model === deviceModel
+      }
+      if (result.model !== DeviceTypes.AR99) return false
+
+      const resultProjectName = normalizeProjectName(result.projectName)
+      if (!SUPPORTED_AR99_PROJECT_NAMES.has(resultProjectName)) return false
+
+      const selectedProjectName = normalizeProjectName(ar99ProjectName)
+      if (!selectedProjectName) return false
+      return resultProjectName === selectedProjectName
+    },
+    [ar99ProjectName, deviceModel],
   )
 
-  // Shared function to handle the forget glasses logic
-  const handleForgetGlasses = useCallback(async () => {
-    await bridge.sendDisconnectWearable()
-    await bridge.sendForgetSmartGlasses()
-    // Clear NavigationHistoryContext history to prevent issues with back navigation
-    clearHistory()
-    // Use dismissTo to properly go back to select-glasses-model and clear the stack
-    router.dismissTo("/pairing/select-glasses-model")
-  }, [clearHistory])
-
-  // Handle Android hardware back button
   useEffect(() => {
-    // Only handle on Android
-    if (Platform.OS !== "android") return
-
-    const onBackPress = () => {
-      // Call our custom back handler
-      handleForgetGlasses()
-      // Return true to prevent default back behavior and stop propagation
-      return true
+    if (!allowedByDeployment) {
+      replace("/pairing/select-glasses-model")
+      return
     }
+    // Two-phase identity: reaching the scan screen marks the chosen model as the
+    // PENDING selection. Promotion to `paired` only happens natively when pairing
+    // succeeds; until then the home card renders a finish-pairing affordance.
+    engine.pairing.markPendingSelection(deviceModel)
+  }, [allowedByDeployment, deviceModel, replace])
 
-    // Use setTimeout to ensure our handler is registered after NavigationHistoryContext
-    const timeout = setTimeout(() => {
-      // Add the event listener - this will be on top of the stack
-      const backHandler = BackHandler.addEventListener("hardwareBackPress", onBackPress)
+  const backOutRanRef = useRef(false)
+  const runBackOutCleanup = () => {
+    if (backOutRanRef.current) return false
+    backOutRanRef.current = true
+    scanGenerationRef.current += 1
+    setScanDiagnostic(null)
+    // Non-destructive back-out: abandonAttempt decides from the LIVE hydrated
+    // default-device read — a re-pair's existing pairing survives, and so does
+    // a pairing that PROMOTED while this flow was open. Backing out is the user
+    // choosing not to pair this model now, so the pending marker goes too. If
+    // the cancel cannot run (the native ownership read failed), fall back to the
+    // plain back-out cleanup.
+    void engine.pairing
+      .abandonAttempt({clearPendingSelection: true})
+      .catch(() => engine.pairing.abandonAttempt())
+      .catch((error) => {
+        console.warn("Pairing scan back-out cleanup failed:", error)
+      })
+    return true
+  }
 
-      // Store the handler for cleanup
-      backHandlerRef.current = backHandler
-    }, 100)
+  focusEffectPreventBack((event) => {
+    if (event && event.actionType !== "GO_BACK" && event.actionType !== "POP") {
+      return
+    }
+    // An event means iOS is already removing this screen (the swipe back, or
+    // handleBackOut's goBack()). expo-router queues goBack() until that removal
+    // lands, so calling it here would pop model selection too.
+    if (runBackOutCleanup() && !event) {
+      goBack()
+    }
+  }, true)
 
-    // Cleanup function
-    return () => {
-      clearTimeout(timeout)
-      if (backHandlerRef.current) {
-        backHandlerRef.current.remove()
-        backHandlerRef.current = null
+  const handleBackOut = () => {
+    if (runBackOutCleanup()) {
+      goBack()
+    }
+  }
+
+  const startScanAttempt = useCallback(async () => {
+    if (!allowedByDeployment) return
+    const generation = scanGenerationRef.current + 1
+    scanGenerationRef.current = generation
+    setScanGeneration(generation)
+    connectingRef.current = false
+    setScanTimedOut(false)
+    setScanDiagnostic(null)
+    setRememberedSearchResults([])
+    try {
+      await engine.pairing.scan(deviceModel)
+    } catch (error) {
+      if (generation === scanGenerationRef.current) {
+        console.error("Failed to start glasses scan:", error)
       }
     }
-  }, [handleForgetGlasses])
+  }, [allowedByDeployment, deviceModel])
 
-  // Ref to store the back handler for cleanup
-  const backHandlerRef = useRef<any>(null)
+  const visibleResults = useMemo(
+    () => rememberedSearchResults.filter((r) => r.name !== "NOTREQUIREDSKIP" && matchesSelectedModel(r)),
+    [rememberedSearchResults, matchesSelectedModel],
+  )
+
+  const visibleResultCountRef = useRef(visibleResults.length)
+  visibleResultCountRef.current = visibleResults.length
+  const hasConnectedDeviceHint = scanDiagnostic?.code === "device_connected_on_phone" && visibleResults.length === 0
 
   useEffect(() => {
-    const handleSearchResult = ({
-      modelName,
-      deviceName,
-      deviceAddress,
-    }: {
-      modelName: string
-      deviceName: string
-      deviceAddress: string
-    }) => {
-      // console.log("GOT SOME SEARCH RESULTS:");
-      // console.log("ModelName: " + modelName);
-      // console.log("DeviceName: " + deviceName);
+    if (visibleResults.length > 0) setScanDiagnostic(null)
+  }, [visibleResults.length])
 
-      if (deviceName === "NOTREQUIREDSKIP") {
-        console.log("SKIPPING")
+  useEffect(
+    () => () => {
+      // Invalidate an in-flight platform lookup when leaving this screen.
+      scanGenerationRef.current += 1
+    },
+    [],
+  )
 
-        // Quick hack // bugfix => we get NOTREQUIREDSKIP twice in some cases, so just stop after the initial one
-        GlobalEventEmitter.removeListener("COMPATIBLE_GLASSES_SEARCH_RESULT", handleSearchResult)
+  useEffect(() => {
+    void startScanAttempt()
+  }, [startScanAttempt])
 
-        triggerGlassesPairingGuide(glassesModelName as string, deviceName, deviceAddress as string)
+  // The scan screen stays mounted under loading. A tap latches this so a double-tap cannot start two
+  // pairings. Coming back must clear it, or the next tap on a glasses row does nothing.
+  useFocusEffect(
+    useCallback(() => {
+      connectingRef.current = false
+    }, []),
+  )
+
+  useEffect(() => {
+    if (!allowedByDeployment) return
+    const skipDevice = searchResults.find((result) => result.name === "NOTREQUIREDSKIP")
+    if (skipDevice) {
+      void triggerGlassesPairingGuide(skipDevice)
+    }
+    // triggerGlassesPairingGuide is intentionally not memoized; run only when results change.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [allowedByDeployment, searchResults])
+
+  const shouldShowDeviceList = visibleResults.length > 0
+
+  useEffect(() => {
+    // Keep scanning while the user chooses so newly discovered units still appear.
+    if (scanTimedOut || visibleResults.length > 0) {
+      return
+    }
+
+    const generation = scanGeneration
+    const timer = setTimeout(() => {
+      if (generation !== scanGenerationRef.current || connectingRef.current) {
         return
       }
-
-      setSearchResults(prevResults => {
-        const isDuplicate = deviceAddress
-          ? prevResults.some(device => device.deviceAddress === deviceAddress)
-          : prevResults.some(device => device.deviceName === deviceName)
-
-        if (!isDuplicate) {
-          const newDevice = new SearchResultDevice(modelName, deviceName, deviceAddress)
-          return [...prevResults, newDevice]
-        }
-        return prevResults
-      })
-    }
-
-    const stopSearch = ({modelName}: {modelName: string}) => {
-      console.log("SEARCH RESULTS:")
-      console.log(JSON.stringify(searchResults))
-      if (searchResultsRef.current.length === 0) {
-        showAlert(
-          "No " + modelName + " found",
-          "Retry search?",
-          [
-            {
-              text: "No",
-              onPress: () => goBack(), // Navigate back if user chooses "No"
-              style: "cancel",
-            },
-            {
-              text: "Yes",
-              onPress: () => bridge.sendSearchForCompatibleDeviceNames(glassesModelName), // Retry search
-            },
-          ],
-          {cancelable: false}, // Prevent closing the alert by tapping outside
-        )
+      setScanTimedOut(true)
+      void BluetoothSdk.stopScan()
+      if (visibleResultCountRef.current === 0) {
+        void engine.pairing.diagnoseEmptyScan(deviceModel).then((diagnostic) => {
+          if (
+            generation === scanGenerationRef.current &&
+            !connectingRef.current &&
+            visibleResultCountRef.current === 0
+          ) {
+            setScanDiagnostic(diagnostic)
+          }
+        })
       }
-    }
-
-    if (!MOCK_CONNECTION) {
-      GlobalEventEmitter.on("COMPATIBLE_GLASSES_SEARCH_RESULT", handleSearchResult)
-      GlobalEventEmitter.on("COMPATIBLE_GLASSES_SEARCH_STOP", stopSearch)
-    }
+    }, PAIRING_SCAN_TIMEOUT_MS)
 
     return () => {
-      if (!MOCK_CONNECTION) {
-        GlobalEventEmitter.removeListener("COMPATIBLE_GLASSES_SEARCH_RESULT", handleSearchResult)
-        GlobalEventEmitter.removeListener("COMPATIBLE_GLASSES_SEARCH_STOP", stopSearch)
-      }
+      clearTimeout(timer)
     }
-  }, [])
+  }, [deviceModel, visibleResults.length, scanGeneration, scanTimedOut])
 
-  useEffect(() => {
-    const initializeAndSearchForDevices = async () => {
-      console.log("Searching for compatible devices for: ", glassesModelName)
-      setSearchResults([])
-      bridge.sendSearchForCompatibleDeviceNames(glassesModelName)
+  const triggerGlassesPairingGuide = async (device: Device) => {
+    if (!allowedByDeployment) return
+    if (connectingRef.current) {
+      return
     }
+    connectingRef.current = true
+    setScanDiagnostic(null)
 
-    if (Platform.OS === "ios") {
-      // on ios, we need to wait for the core communicator to be fully initialized and sending this twice is just the easiest way to do that
-      // initializeAndSearchForDevices()
-      setTimeout(() => {
-        initializeAndSearchForDevices()
-      }, 3000)
-    } else {
-      initializeAndSearchForDevices()
-    }
-  }, [])
-
-  useEffect(() => {
-    // If puck gets d/c'd here, return to home
-    //     if (!status.core_info.puck_connected) {
-    //       router.dismissAll()
-    //       replace("/(tabs)/home")
-    //     }
-
-    // If pairing successful, return to home
-    if (status.core_info.puck_connected && status.glasses_info?.model_name) {
-      router.dismissAll()
-      replace("/(tabs)/home")
-    }
-  }, [status])
-
-  const triggerGlassesPairingGuide = async (glassesModelName: string, deviceName: string, deviceAddress: string) => {
-    // On Android, we need to check both microphone and location permissions
     if (Platform.OS === "android") {
-      // First check location permission, which is required for Bluetooth scanning on Android
       const hasLocationPermission = await requestFeaturePermissions(PermissionFeatures.LOCATION)
-
       if (!hasLocationPermission) {
-        // Inform the user that location permission is required for Bluetooth scanning
+        // Keep the list available for an explicit retry after permissions change.
+        connectingRef.current = false
+        setScanTimedOut(true)
+        void BluetoothSdk.stopScan()
         showAlert(
           "Location Permission Required",
           "Location permission is required to scan for and connect to smart glasses on Android. This is a requirement of the Android Bluetooth system.",
           [{text: "OK"}],
         )
-        return // Stop the connection process
+        return
       }
     }
 
-    // Next, check microphone permission for all platforms
-    const hasMicPermission = await requestFeaturePermissions(PermissionFeatures.MICROPHONE)
-
-    // Only proceed if permission is granted
-    if (!hasMicPermission) {
-      // Inform the user that microphone permission is required
-      showAlert(
-        "Microphone Permission Required",
-        "Microphone permission is required to connect to smart glasses. Voice control and audio features are essential for the AR experience.",
-        [{text: "OK"}],
-      )
-      return // Stop the connection process
-    }
-
-    // update the preferredmic to be the phone mic:
-    await useSettingsStore.getState().setSetting(SETTINGS_KEYS.preferred_mic, "phone")
-    bridge.sendSetPreferredMic("phone") // TODO: config: remove
-
-    // All permissions granted, proceed with connecting to the wearable
-    setTimeout(() => {
-      // give some time to show the loader (otherwise it's a bit jarring)
-      bridge.sendConnectWearable(glassesModelName, deviceName, deviceAddress)
-    }, 2000)
-    push("/pairing/loading", {glassesModelName: glassesModelName})
+    const resolvedProjectName = deviceModel === DeviceTypes.AR99 ? (device.projectName ?? ar99ProjectName) : undefined
+    push("/pairing/loading", {
+      device: JSON.stringify(device),
+      deviceModel: device.model,
+      deviceName: device.name,
+      ar99ProjectName: resolvedProjectName,
+    })
   }
 
-  const _glassesImage = useMemo(() => getGlassesImage(glassesModelName), [glassesModelName])
+  const filterDeviceName = (deviceName: string) => deviceName.replace("MENTRA_DISPLAY_", "")
+
+  const getAr99ResultDisplayName = (device: Device) => getAr99DisplayName(device.projectName ?? ar99ProjectName)
+
+  const formatAr99Subtitle = (device: Device) => {
+    const rawName = filterDeviceName(device.name)
+    const normalizedProjectName = normalizeProjectName(device.projectName ?? ar99ProjectName)
+    const deviceDisplayName = getAr99ResultDisplayName(device)
+
+    if (normalizedProjectName === "AR99") {
+      const serial = rawName.replace(/^SN:\s*/i, "").trim()
+      return `${deviceDisplayName}-${serial || rawName}`
+    }
+
+    return rawName
+  }
+
+  useEffect(() => {
+    setRememberedSearchResults((prev) => {
+      const combined = [...prev]
+      for (const result of searchResults) {
+        if (!matchesSelectedModel(result)) {
+          continue
+        }
+        const existingIndex = combined.findIndex((r) => r.id === result.id)
+        if (existingIndex >= 0) {
+          combined[existingIndex] = result
+        } else {
+          combined.push(result)
+        }
+      }
+      return combined
+    })
+  }, [searchResults, matchesSelectedModel])
+
+  const handleTryAgain = async () => {
+    // Restart scan in place — do not pop back to prep.
+    await BluetoothSdk.stopScan()
+    await startScanAttempt()
+  }
+
+  const scanTitle = hasConnectedDeviceHint
+    ? translate("pairing:connectedOnPhoneTitle")
+    : scanTimedOut
+      ? translate("pairing:noGlassesFound")
+      : translate("pairing:scanningForGlassesModel", {model: selectedDisplayName})
+
+  const deviceList = (className: string, contentContainerClassName: string) => (
+    <ScrollView className={className} contentContainerClassName={contentContainerClassName}>
+      <Group>
+        {visibleResults.map((res: Device) => (
+          <DiscoveredGlassesRow
+            key={res.id}
+            title={deviceModel === DeviceTypes.AR99 ? getAr99ResultDisplayName(res) : selectedDisplayName}
+            subtitle={deviceModel === DeviceTypes.AR99 ? formatAr99Subtitle(res) : filterDeviceName(res.name)}
+            onPress={() => triggerGlassesPairingGuide(res)}
+          />
+        ))}
+      </Group>
+    </ScrollView>
+  )
 
   return (
-    <Screen preset="fixed" style={{paddingHorizontal: theme.spacing.md}} safeAreaEdges={["bottom"]}>
-      <Header
-        leftIcon="caretLeft"
-        onLeftPress={handleForgetGlasses}
-        RightActionComponent={
-          <PillButton
-            text="Help"
-            variant="icon"
-            onPress={() => setShowTroubleshootingModal(true)}
-            buttonStyle={{marginRight: theme.spacing.md}}
-          />
-        }
-      />
-      <View style={styles.contentContainer}>
-        <PairingDeviceInfo glassesModelName={glassesModelName} />
-      </View>
-      <ScrollView
-        style={{marginBottom: 20, marginTop: 10, marginRight: -theme.spacing.md, paddingRight: theme.spacing.md}}>
-        <Animated.View style={scrollViewAnimatedStyle}>
-          {/* DISPLAY LIST OF BLUETOOTH SEARCH RESULTS */}
-          {searchResults && searchResults.length > 0 && (
-            <>
-              {searchResults.map((device, index) => (
-                <TouchableOpacity
-                  key={index}
-                  style={themed($settingItem)}
-                  onPress={() => {
-                    triggerGlassesPairingGuide(device.deviceMode, device.deviceName, device.deviceAddress)
-                  }}>
-                  {/* <Image source={glassesImage} style={styles.glassesImage} /> */}
-                  <View style={styles.settingTextContainer}>
-                    <Text
-                      text={`${glassesModelName}  ${device.deviceName}`}
-                      style={[
-                        styles.label,
-                        {
-                          color: theme.colors.text,
-                        },
-                      ]}
-                    />
-                  </View>
-                  <Icon name="angle-right" size={24} color={theme.colors.text} />
-                </TouchableOpacity>
-              ))}
-            </>
-          )}
-        </Animated.View>
-      </ScrollView>
+    <Screen preset="fixed" safeAreaEdges={["bottom"]} extraAndroidInsets>
+      <Header leftIcon="chevron-left" onLeftPress={handleBackOut} RightActionComponent={<MentraLogoStandalone />} />
+      <View className="flex-1 justify-center">
+        <GlassView className="gap-6 rounded-3xl p-6 bg-primary-foreground" transparent={false}>
+          <Image source={selectedImage} className="h-[90px] w-[156px] mx-auto" resizeMode="contain" />
+          <Text className="text-center text-xl font-semibold text-text-dim" text={scanTitle} />
 
+          {scanTimedOut ? (
+            <View className="gap-4 py-4">
+              <Text
+                className="text-center text-sm text-muted-foreground"
+                text={
+                  hasConnectedDeviceHint
+                    ? translate("pairing:connectedOnPhoneHint")
+                    : translate("pairing:liveScanHelpInfo")
+                }
+              />
+              {shouldShowDeviceList ? deviceList("max-h-[220px] -mr-4 pr-4", "my-2") : null}
+              <Button preset="primary" tx="pairing:tryAgain" onPress={handleTryAgain} className="w-full" />
+            </View>
+          ) : !shouldShowDeviceList ? (
+            <View className="justify-center items-center gap-3 min-h-20 py-4">
+              <ActivityIndicator size="large" color={theme.colors.foreground} />
+            </View>
+          ) : (
+            deviceList("max-h-[300px] -mr-4 pr-4", "my-4")
+          )}
+        </GlassView>
+      </View>
+      <Button
+        preset="secondary"
+        tx="pairing:needMoreHelp"
+        onPress={() => setShowTroubleshootingModal(true)}
+        className="w-full"
+      />
       <GlassesTroubleshootingModal
         isVisible={showTroubleshootingModal}
         onClose={() => setShowTroubleshootingModal(false)}
-        glassesModelName={glassesModelName}
+        deviceModel={deviceModel}
       />
     </Screen>
   )
 }
-
-const $settingItem: ThemedStyle<ViewStyle> = ({colors, spacing}) => ({
-  flexDirection: "row",
-  alignItems: "center",
-  justifyContent: "space-between",
-  // Increased padding to give it a "bigger" look
-  paddingVertical: spacing.sm,
-  paddingHorizontal: 15,
-
-  // Larger margin to separate each card
-  marginVertical: 8,
-
-  // Rounded corners
-  borderRadius: 10,
-  borderWidth: spacing.xxxs,
-  borderColor: colors.border,
-
-  // More subtle shadow for iOS
-  shadowColor: "#000",
-  shadowOpacity: 0.08,
-  shadowRadius: 3,
-  shadowOffset: {width: 0, height: 1},
-
-  // More subtle elevation for Android
-  elevation: 2,
-  backgroundColor: colors.backgroundAlt,
-})
-
-const styles = {
-  contentContainer: {
-    // alignItems: "center",
-    // justifyContent: "center",
-    height: 320,
-    // backgroundColor: "red",
-  },
-  settingTextContainer: {
-    flex: 1,
-    paddingHorizontal: 10,
-  },
-  label: {
-    fontSize: 16,
-    fontWeight: "600",
-    flexWrap: "wrap",
-    marginTop: 5,
-  },
-} as const

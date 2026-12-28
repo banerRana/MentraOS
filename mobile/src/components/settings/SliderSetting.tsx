@@ -1,158 +1,112 @@
-import {ThemedStyle} from "@/theme"
-import {useAppTheme} from "@/utils/useAppTheme"
-import {View, ViewStyle, TextStyle} from "react-native"
-import {Slider} from "react-native-elements"
+import {Platform, View, ViewStyle} from "react-native"
+import {Host as IosHost, Slider as IosSlider} from "@expo/ui/swift-ui"
+import {Host as AndroidHost, Slider as AndroidSlider} from "@expo/ui/jetpack-compose"
+
 import {Text} from "@/components/ignite"
+import {useAppTheme} from "@/contexts/ThemeContext"
+import {useEffect, useState} from "react"
 
 type SliderSettingProps = {
   label: string
   subtitle?: string
-  value: number | undefined // Allow undefined if value might not always be set
+  value: number | undefined
   min: number
   max: number
-  onValueChange: (value: number) => void // For immediate feedback, e.g., UI updates
-  onValueSet: (value: number) => void // For BLE requests or final actions
-  containerStyle?: ViewStyle
+  onValueChange: (value: number) => void
+  onValueSet: (value: number) => void
+  style?: ViewStyle
   disableBorder?: boolean
+  isFirst?: boolean
+  isLast?: boolean
 }
 
 const SliderSetting: React.FC<SliderSettingProps> = ({
   label,
   subtitle,
-  value = 0, // Default value if not provided
+  value = 0,
   min,
   max,
   onValueChange,
   onValueSet,
-  containerStyle,
+  style,
   disableBorder = false,
+  isFirst,
+  isLast,
 }) => {
+  const {theme} = useAppTheme()
+  const safeValue = value || 0
+  const [localValue, setLocalValue] = useState<number>(safeValue)
+
+  // Keep the displayed readout + slider position in sync with external prop
+  // updates (e.g. settings synced from cloud after mount).
+  useEffect(() => {
+    setLocalValue(safeValue)
+  }, [safeValue])
+
   const handleValueChange = (val: number) => {
-    const roundedValue = Math.round(val)
-    onValueChange(roundedValue) // Emit only integer values
+    setLocalValue(Math.round(val))
+    onValueChange(Math.round(val))
   }
 
-  const handleValueSet = (val: number) => {
-    const roundedValue = Math.round(val)
-    onValueSet(roundedValue) // Emit only integer values
+  const handleEditingChanged = (isEditing: boolean) => {
+    if (!isEditing) {
+      onValueSet(Math.round(localValue))
+    }
   }
 
-  const {theme, themed} = useAppTheme()
+  const handleValueSet = () => {
+    onValueSet(Math.round(localValue))
+  }
+
+  const groupedStyle: ViewStyle | undefined =
+    isFirst !== undefined || isLast !== undefined
+      ? {
+          borderTopLeftRadius: isFirst ? theme.spacing.s4 : theme.spacing.s1,
+          borderTopRightRadius: isFirst ? theme.spacing.s4 : theme.spacing.s1,
+          borderBottomLeftRadius: isLast ? theme.spacing.s4 : theme.spacing.s1,
+          borderBottomRightRadius: isLast ? theme.spacing.s4 : theme.spacing.s1,
+          marginBottom: isLast ? 0 : theme.spacing.s2,
+        }
+      : undefined
+
+  const sliderHeight = 40
 
   return (
-    <View style={[themed($container), disableBorder && {borderWidth: 0}, containerStyle]}>
-      <View style={themed($textContainer)}>
-        <View style={themed($labelRow)}>
-          <Text text={label} style={themed($label)} />
-          <Text text={String(value || 0)} style={themed($valueText)} />
+    <View
+      className="w-full bg-primary-foreground rounded-2xl px-4 py-4"
+      style={[groupedStyle, disableBorder && {borderWidth: 0}, style]}>
+      <View className="w-full mb-2 gap-1">
+        <View className="w-full flex-row items-center justify-between">
+          <Text text={label} className="text-sm font-semibold text-foreground" />
+          <Text text={String(localValue)} className="text-sm font-medium text-muted-foreground" />
         </View>
-        {subtitle && <Text text={subtitle} style={themed($subtitle)} />}
+        {subtitle && <Text text={subtitle} className="text-xs text-muted-foreground" />}
       </View>
-      <View style={themed($sliderRow)}>
-        <Text text={String(min)} style={themed($minMaxText)} />
-        <View style={themed($sliderContainer)}>
-          <Slider
-            style={themed($slider)}
-            value={value || 0} // Fallback to 0 if undefined
-            onValueChange={handleValueChange} // Wrap the callback to round values
-            onSlidingComplete={handleValueSet} // Wrap the callback to round values
-            minimumValue={min}
-            maximumValue={max}
-            minimumTrackTintColor={theme.colors.sliderTrackActive}
-            maximumTrackTintColor={theme.colors.sliderTrackInactive}
-            thumbStyle={{
-              width: 24,
-              height: 24,
-              backgroundColor: theme.isDark ? theme.colors.sliderThumb : "#FFFFFF",
-              borderRadius: 12,
-              // Add purple border in light theme to match toggle styling
-              ...(!theme.isDark && {
-                borderColor: theme.colors.switchBorder,
-                borderWidth: 2,
-                shadowColor: "#000",
-                shadowOffset: {
-                  width: 0,
-                  height: 2,
-                },
-                shadowOpacity: 0.15,
-                shadowRadius: 3,
-                elevation: 3, // For Android
-              }),
-            }}
+      {Platform.OS === "ios" ? (
+        <IosHost style={{width: "100%", height: sliderHeight}}>
+          <IosSlider
+            value={localValue}
+            min={min}
+            max={max}
+            step={1}
+            onValueChange={handleValueChange}
+            onEditingChanged={handleEditingChanged}
           />
-        </View>
-        <Text text={String(max)} style={themed($minMaxText)} />
-      </View>
+        </IosHost>
+      ) : (
+        <AndroidHost style={{width: "100%", height: sliderHeight}}>
+          <AndroidSlider
+            value={localValue}
+            min={min}
+            max={max}
+            steps={Math.max(0, max - min - 1)}
+            onValueChange={handleValueChange}
+            onValueChangeFinished={handleValueSet}
+          />
+        </AndroidHost>
+      )}
     </View>
   )
 }
-
-const $container: ThemedStyle<ViewStyle> = ({colors, spacing, borderRadius}) => ({
-  flexDirection: "column",
-  justifyContent: "flex-start",
-  alignItems: "flex-start",
-  width: "100%",
-  backgroundColor: colors.backgroundAlt,
-  paddingVertical: spacing.md,
-  paddingHorizontal: spacing.lg,
-  borderRadius: borderRadius.md,
-  borderWidth: spacing.xxxs,
-  borderColor: colors.border,
-})
-
-const $textContainer: ThemedStyle<ViewStyle> = () => ({
-  flexDirection: "column",
-  alignItems: "flex-start",
-  justifyContent: "flex-start",
-  gap: 4,
-  width: "100%",
-  marginBottom: 8,
-})
-
-const $label: ThemedStyle<TextStyle> = ({colors}) => ({
-  fontSize: 15,
-  color: colors.text,
-})
-
-const $subtitle: ThemedStyle<TextStyle> = ({colors}) => ({
-  fontSize: 12,
-  color: colors.textDim,
-})
-
-const $sliderRow: ThemedStyle<ViewStyle> = ({spacing}) => ({
-  flexDirection: "row",
-  alignItems: "center",
-  gap: spacing.xs,
-  width: "100%",
-})
-
-const $sliderContainer: ThemedStyle<ViewStyle> = () => ({
-  flex: 1,
-})
-
-const $slider: ThemedStyle<ViewStyle> = () => ({
-  width: "100%",
-  height: 40,
-})
-
-const $labelRow: ThemedStyle<ViewStyle> = () => ({
-  flexDirection: "row",
-  justifyContent: "space-between",
-  alignItems: "center",
-  width: "100%",
-})
-
-const $valueText: ThemedStyle<TextStyle> = ({colors}) => ({
-  fontSize: 15,
-  color: colors.textDim,
-  fontWeight: "500",
-})
-
-const $minMaxText: ThemedStyle<TextStyle> = ({colors}) => ({
-  fontSize: 12,
-  color: colors.textDim,
-  minWidth: 25,
-  textAlign: "center",
-})
 
 export default SliderSetting

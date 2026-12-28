@@ -1,5 +1,11 @@
 ### Quickstart
 
+## Requirements
+
+**⚠️ Physical Device Required**
+
+MentraOS relies heavily on BLE/Bluetooth connectivity to communicate with smart glasses. **Android Emulator and iOS Simulator do not support Bluetooth**, so you **must use a physical device** for testing MentraOS.
+
 ### Windows Setup
 
 ```bash
@@ -13,6 +19,57 @@ choco install -y nodejs-lts microsoft-openjdk17
 ```
 
 Install swiftformat from https://github.com/nicklockwood/SwiftFormat/releases
+
+### Mac Setup
+
+1. **Install tooling** (Homebrew):
+
+   ```bash
+   brew install bun node@20 android-platform-tools
+   ```
+
+   Install **Android Studio** and open it once so the Android SDK, NDK, and build tools install. Default SDK path is `~/Library/Android/sdk`.
+
+2. **Shell environment** — add to `~/.zshrc` (adjust paths if your SDK or Studio install differs):
+
+   ```bash
+   export BUN_INSTALL="$HOME/.bun"
+   export PATH="$BUN_INSTALL/bin:$PATH"
+   export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
+   export ANDROID_HOME="$HOME/Library/Android/sdk"
+   export ANDROID_SDK_ROOT="$ANDROID_HOME"
+   export PATH="$JAVA_HOME/bin:$ANDROID_HOME/platform-tools:$PATH"
+   ```
+
+   Then `source ~/.zshrc`.
+
+3. **Global Gradle** — optional but recommended so Expo-regenerated `android/` still finds Java and Node. Create or edit `~/.gradle/gradle.properties`:
+   - Point `org.gradle.java.home` at Android Studio’s JBR (same path as `JAVA_HOME` above).
+   - Set `org.gradle.jvmargs` to include `-Dorg.gradle.project.nodePath=/opt/homebrew/bin/node` (or your `which node`).
+   - Optionally set `sdk.dir` to your Android SDK path.
+
+   The `bun android` script runs `expo prebuild` and then pins the Gradle wrapper and writes `android/local.properties` so builds keep working after regenerating `android/`.
+
+4. **Git** — set `git config --global user.name` (and `user.email`) so local build metadata scripts don’t fail on missing identity.
+
+5. **Run Android** — use a **physical device** (BLE is not available in emulators):
+
+Create a mobile/.env with valid values.
+
+```bash
+bun install
+bun android
+```
+
+(`bun android` runs prebuild, then `expo run:android` on a connected device.)
+
+Then iterate on code with
+
+```bash
+bun start --clear
+```
+
+For iOS on Mac, follow the **iOS** section below (Xcode, CocoaPods).
 
 ## Android
 
@@ -45,6 +102,15 @@ bun run start
 for pure JS changes once you have a build installed all you need to run is
 `bun run start`
 
+## Miniapps in local builds
+
+The app bundles no miniapps: every build installs them from its deployment's miniapp host, and keeps them updated from there ([`scripts/local-miniapps.mjs`](scripts/local-miniapps.mjs) serves debug builds).
+
+- **Debug builds get every miniapp live.** `bun start`, `bun android` and `bun ios` start the dev server of each miniapp in the checkout's `miniapps/` folder, and of each folder listed in `MENTRA_EXTRA_MINIAPPS` (separated like `PATH`) (`mentra-miniapp dev`, frontend only). The debug app installs all of them on launch as local builds, with no QR code, and reloads one whenever you save a change to it. The frontends call the dev backend their `.env.example` names, or the one your miniapp's `.env` names. `MENTRA_DEV_MINIAPPS=0` serves none. To run the iOS app on your Mac, start `bun start`, then `bun ios:mac --debug` in a second terminal.
+- **Other builds install them from the miniapp host.** Release builds (`bun ios:mac` without `--debug`, `bun ios:release`, `bun android:release` and the like) and CI's install the versions published to their deployment's host, not your working tree.
+
+If Xcode hangs resolving the Mapbox packages, the Mapbox download token in `~/.netrc` has expired: run the build once under `doppler run` (which refreshes it) or update it by hand.
+
 ## IF YOU HAVE ISSUES BUILDING DUE TO UI REFRESH, SEE HERE:
 
 Due to the UI refresh there will be some weird cache issues. Do this to fix them...
@@ -54,7 +120,7 @@ bun install
 bun expo prebuild
 rm -rf android/build android/.gradle node_modules .expo .bundle android/app/build android/app/src/main/assets
 bun install
-./fix-react-native-symlinks.sh
+./scripts/fix-react-native-symlinks.sh
 bun android
 bun run start
 ```
@@ -91,12 +157,9 @@ const MyComponent = () => {
 };
 ```
 
-## Running Maestro end-to-end tests
-
-Follow our [Maestro Setup](https://ignitecookbook.com/docs/recipes/MaestroSetup) recipe.
-
 ---
 
 ### Development Guidelines
 
-For detailed coding standards and best practices for MentraOS Manager development, please see our [MentraOS Manager Development Guidelines](https://docs.mentraos.com/contributing/mentraos-manager-guidelines).
+For current development workflows, coding standards, and agent guidance, see
+the [Mentra App Guidelines](AGENTS.md).

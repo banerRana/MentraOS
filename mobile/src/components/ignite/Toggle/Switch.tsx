@@ -1,13 +1,12 @@
 import {useEffect, useMemo, useRef, useCallback, useState} from "react"
-import {Animated, Image, ImageStyle, Platform, StyleProp, TextStyle, View, ViewStyle} from "react-native"
+import {Animated, Image, ImageSourcePropType, ImageStyle, Platform, StyleProp, TextStyle, View, ViewStyle} from "react-native"
 
-import {$styles} from "@/theme"
 import {iconRegistry} from "@/components/ignite/Icon"
+import {useAppTheme} from "@/contexts/ThemeContext"
 import {isRTL} from "@/i18n"
-import {$inputOuterBase, BaseToggleInputProps, Toggle, ToggleProps} from "./Toggle"
-import {useAppTheme} from "@/utils/useAppTheme"
 import type {ThemedStyle} from "@/theme"
-import {SETTINGS_KEYS, useSetting} from "@/stores/settings"
+
+import {$inputOuterBase, BaseToggleInputProps, Toggle, ToggleProps} from "./Toggle"
 
 export interface SwitchToggleProps extends Omit<ToggleProps<SwitchInputProps>, "ToggleInput"> {
   /**
@@ -32,21 +31,17 @@ interface SwitchInputProps extends BaseToggleInputProps<SwitchToggleProps> {
  */
 export function Switch(props: SwitchToggleProps) {
   const {accessibilityMode, ...rest} = props
-  const [showNewUi] = useSetting(SETTINGS_KEYS.new_ui)
 
   const switchInput = useCallback(
     (toggleProps: SwitchInputProps) => {
-      if (showNewUi) {
-        return <ModernSwitchInput {...toggleProps} accessibilityMode={accessibilityMode} />
-      }
-      return <SwitchInput {...toggleProps} accessibilityMode={accessibilityMode} />
+      return <ModernSwitchInput {...toggleProps} accessibilityMode={accessibilityMode} />
     },
-    [accessibilityMode, showNewUi],
+    [accessibilityMode],
   )
   return <Toggle accessibilityRole="switch" {...rest} ToggleInput={switchInput} hitSlop={rest.hitSlop || 16} />
 }
 
-function SwitchInput(props: SwitchInputProps) {
+function _SwitchInput(props: SwitchInputProps) {
   const {
     on,
     status,
@@ -92,11 +87,11 @@ function SwitchInput(props: SwitchInputProps) {
   const knobSizeFallback = 2
 
   const knobWidth = [$detailStyleOverride?.width, $switchDetail?.width, knobSizeFallback].find(
-    v => typeof v === "number",
+    (v) => typeof v === "number",
   )
 
   const knobHeight = [$detailStyleOverride?.height, $switchDetail?.height, knobSizeFallback].find(
-    v => typeof v === "number",
+    (v) => typeof v === "number",
   )
 
   const offBackgroundColor = [status === "error" && colors.errorBackground, colors.switchTrackOff].filter(Boolean)[0]
@@ -108,19 +103,19 @@ function SwitchInput(props: SwitchInputProps) {
       return [
         // $detailStyleOverride?.backgroundColor,
         status === "error" && colors.error,
-        colors.switchThumbOn || colors.switchThumb, // Use switchThumbOn if available, fallback to switchThumb
+        colors.primary, // Use switchThumbOn if available, fallback to switchThumb
       ].filter(Boolean)[0]
     } else {
       return [
         // $innerStyleOverride?.backgroundColor,
         status === "error" && colors.error,
-        colors.switchThumbOff || "#E0E0E0", // More noticeable gray when off
+        colors.background,
       ].filter(Boolean)[0]
     }
   })()
 
   const rtlAdjustment = isRTL ? -1 : 1
-  const $themedSwitchInner = useMemo(() => themed([$styles.toggleInner, $switchInner]), [themed])
+  const $themedSwitchInner = useMemo(() => themed($switchInner), [themed])
 
   const offsetLeft = ($innerStyleOverride?.paddingStart ||
     $innerStyleOverride?.paddingLeft ||
@@ -164,7 +159,7 @@ function SwitchInput(props: SwitchInputProps) {
           {
             backgroundColor: animatedTrackColor,
             borderColor: colors.switchBorder,
-            borderWidth: spacing.xxxs,
+            borderWidth: spacing.s0_5,
           },
           $outerStyleOverride,
         ]}></Animated.View>
@@ -177,7 +172,7 @@ function SwitchInput(props: SwitchInputProps) {
           {
             backgroundColor: knobBackgroundColor,
             borderColor: colors.switchBorder,
-            borderWidth: theme.spacing.xxxs,
+            borderWidth: theme.spacing.s0_5,
           },
         ]}
       />
@@ -218,13 +213,13 @@ function ModernSwitchInput(props: SwitchInputProps) {
   const knobSize = 24
   const knobMargin = 2
 
-  const offBackgroundColor = [status === "error" && colors.errorBackground, colors.switchTrackOff].filter(Boolean)[0]
+  const offBackgroundColor = [status === "error" && colors.errorBackground, colors.sidebar_border].filter(Boolean)[0]
 
-  const onBackgroundColor = [status === "error" && colors.errorBackground, colors.switchTrackOn].filter(Boolean)[0]
+  const onBackgroundColor = [status === "error" && colors.errorBackground, colors.primary].filter(Boolean)[0]
 
-  const offKnobColor = [status === "error" && colors.error, colors.switchThumbOff].filter(Boolean)[0]
+  const offKnobColor = [status === "error" && colors.error, colors.background].filter(Boolean)[0]
 
-  const onKnobColor = [status === "error" && colors.error, colors.switchThumbOn].filter(Boolean)[0]
+  const onKnobColor = [status === "error" && colors.error, colors.background].filter(Boolean)[0]
 
   // Calculate all interpolations from single animated value
   const translateX = animValue.interpolate({
@@ -319,14 +314,20 @@ function _SwitchAccessibilityLabel(props: SwitchInputProps & {role: "on" | "off"
         />
       )}
 
-      {accessibilityMode === "icon" && shouldLabelBeVisible && (
-        <Image
-          style={[$switchAccessibilityIcon, {tintColor: color}]}
-          source={role === "off" ? iconRegistry.hidden : iconRegistry.view}
-        />
-      )}
+      {accessibilityMode === "icon" &&
+        shouldLabelBeVisible &&
+        getSwitchAccessibilityIcon(role) != null && (
+          <Image style={[$switchAccessibilityIcon, {tintColor: color}]} source={getSwitchAccessibilityIcon(role)!} />
+        )}
     </View>
   )
+}
+
+function getSwitchAccessibilityIcon(role: "on" | "off"): ImageSourcePropType | undefined {
+  const source = (iconRegistry as Record<string, unknown>)[role === "off" ? "hidden" : "view"]
+  return typeof source === "number" || (source != null && typeof source === "object")
+    ? (source as ImageSourcePropType)
+    : undefined
 }
 
 const $inputOuter: StyleProp<ViewStyle> = [$inputOuterBase, {height: 16, width: 32, borderRadius: 16}]
@@ -345,7 +346,7 @@ const $switchDetail: SwitchToggleProps["inputDetailStyle"] = {
   height: 24,
 }
 
-const $switchAccessibility: TextStyle = {
+const $switchAccessibility: ViewStyle = {
   width: "40%",
   justifyContent: "center",
   alignItems: "center",

@@ -1,8 +1,9 @@
 import {useEffect, useRef} from "react"
 import {StyleProp, View, ViewStyle, Animated} from "react-native"
-import {$styles} from "../../../theme"
+
+import {useAppTheme} from "@/contexts/ThemeContext"
+
 import {$inputOuterBase, BaseToggleInputProps, ToggleProps, Toggle} from "./Toggle"
-import {useAppTheme} from "@/utils/useAppTheme"
 
 export interface RadioToggleProps extends Omit<ToggleProps<RadioInputProps>, "ToggleInput"> {
   /**
@@ -60,7 +61,6 @@ function RadioInput(props: RadioInputProps) {
   ].filter(Boolean)[0]
 
   const onBackgroundColor = [
-    disabled && colors.transparent,
     status === "error" && colors.errorBackground,
     colors.palette.neutral100,
   ].filter(Boolean)[0]
@@ -76,7 +76,6 @@ function RadioInput(props: RadioInputProps) {
       style={[$inputOuter, {backgroundColor: offBackgroundColor, borderColor: outerBorderColor}, $outerStyleOverride]}>
       <Animated.View
         style={[
-          $styles.toggleInner,
           {backgroundColor: onBackgroundColor},
           $innerStyleOverride,
           {opacity: opacity.current},

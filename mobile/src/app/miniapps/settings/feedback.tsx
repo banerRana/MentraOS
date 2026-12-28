@@ -1,0 +1,414 @@
+import {useLocalSearchParams} from "expo-router"
+import * as ImagePicker from "expo-image-picker"
+import * as Clipboard from "expo-clipboard"
+import {useRef, useState} from "react"
+import {Image, Platform, Pressable, ScrollView, TextInput, View, Linking, ActivityIndicator} from "react-native"
+
+import {Button, Icon, Screen, Text} from "@/components/ignite"
+import {useAppTheme} from "@/contexts/ThemeContext"
+import {useAuth} from "@/contexts/AuthContext"
+import {translate} from "@/i18n"
+import {RadioGroup, RatingButtons, StarRating} from "@/components/ui"
+import {
+  buildReportDetails,
+  buildReportSurfaceContext,
+  resolveFeedbackTriggerReason,
+  submitBugReport,
+} from "@/services/bugReport/bugReportSubmission"
+import {buildReportTrigger} from "@/services/bugReport/bugReportCategorization"
+import {useNavigationStore} from "@/stores/navigation"
+import {engine, SETTINGS, useSetting} from "@mentra/engine"
+import showAlert from "@/utils/AlertUtils"
+import {logPermissionAlert} from "@/utils/permissionLog"
+import {useRegisterCapsule} from "@/stores/capsule"
+import {useFeedbackFormOpen} from "@/effects/ScreenshotFeedbackPrompt"
+import {deploymentStore} from "@/services/deployment"
+
+export default function FeedbackPage() {
+  useFeedbackFormOpen()
+  const params = useLocalSearchParams<{
+    triggerSource?: string
+    triggerReason?: string
+    sourceRoute?: string
+    sourceAppletPackageName?: string
+    sourceAppletName?: string
+  }>()
+  const [savedContactEmail, setSavedContactEmail] = useSetting(SETTINGS.contact_email.key)
+  const [email, setEmail] = useState((savedContactEmail as string) || "")
+  const [feedbackType, setFeedbackType] = useState<"bug" | "feature">("bug")
+  const [description, setDescription] = useState("")
+  const [severityRating, setSeverityRating] = useState<number | null>(null)
+  const [feedbackText, setFeedbackText] = useState("")
+  const [experienceRating, setExperienceRating] = useState<number | null>(null)
+  const [isSubmitting, setIsSubmitting] = useState(false)
+  const [screenshots, setScreenshots] = useState<ImagePicker.ImagePickerAsset[]>([])
+
+  const MAX_SCREENSHOTS = 5
+
+  const {theme} = useAppTheme()
+  const {user} = useAuth()
+  const viewShotRef = useRef<View>(null)
+  const {goBack, getPreviousRoute} = useNavigationStore.getState()
+  const deployment = deploymentStore.getActive()
+  const reviewUrl =
+    Platform.OS === "ios"
+      ? deployment.manifest.appUpdates.reviewUrls.ios
+      : deployment.manifest.appUpdates.reviewUrls.android
+
+  useRegisterCapsule({
+    packageName: "com.mentra.settings",
+    viewShotRef,
+    visibleOnRoutes: ["/miniapps/settings/feedback"],
+  })
+
+  const userEmail = user?.email ?? ""
+
+  const isApplePrivateRelay = userEmail.includes("@privaterelay.appleid.com") || userEmail.includes("@icloud.com")
+
+  const pickScreenshots = async () => {
+    // Request permission
+    const {status} = await ImagePicker.requestMediaLibraryPermissionsAsync()
+    if (status !== "granted") {
+      logPermissionAlert(
+        "photo_library",
+        `requestMediaLibraryPermissionsAsync status=${status}`,
+        "feedback_photo_permission",
+      )
+      showAlert(translate("common:error"), translate("feedback:photoPermissionRequired"), [
+        {text: translate("common:ok")},
+      ])
+      return
+    }
+
+    // Launch image picker
+    const result = await ImagePicker.launchImageLibraryAsync({
+      mediaTypes: ImagePicker.MediaTypeOptions.Images,
+      allowsMultipleSelection: true,
+      selectionLimit: MAX_SCREENSHOTS - screenshots.length,
+      quality: 0.8,
+    })
+
+    if (!result.canceled && result.assets.length > 0) {
+      setScreenshots((prev) => [...prev, ...result.assets].slice(0, MAX_SCREENSHOTS))
+    }
+  }
+
+  const removeScreenshot = (index: number) => {
+    setScreenshots((prev) => prev.filter((_, i) => i !== index))
+  }
+
+  const handleSubmitFeedback = async () => {
+    setIsSubmitting(true)
+
+    // Persist the contact email for next time
+    if (isApplePrivateRelay && email.trim()) {
+      setSavedContactEmail(email.trim())
+    }
+
+    // Check if user rated 4-5 stars on feature request
+    const shouldPromptAppRating = feedbackType === "feature" && experienceRating !== null && experienceRating >= 4
+    const triggerSource = typeof params.triggerSource === "string" ? params.triggerSource : "feedback_screen"
+    const triggerReason = resolveFeedbackTriggerReason(params.triggerReason, feedbackType)
+    const sourceAppletPackageName =
+      typeof params.sourceAppletPackageName === "string" ? params.sourceAppletPackageName.trim() : ""
+    const sourceAppletName = typeof params.sourceAppletName === "string" ? params.sourceAppletName.trim() : ""
+    const sourceRoute = typeof params.sourceRoute === "string" ? params.sourceRoute : getPreviousRoute()
+    const reportContext = buildReportSurfaceContext({
+      surface: "feedback_form",
+      route: "/miniapps/settings/feedback",
+      source: triggerSource,
+      sourceRoute,
+      reason: triggerReason,
+      sourceAppletPackageName,
+      sourceAppletName,
+    })
+
+    let reportId: string
+    // Bug reports and feature requests both go through the engine reports surface.
+    if (feedbackType === "bug") {
+      const trigger = buildReportTrigger({
+        triggerSource,
+        triggerReason,
+        sourceAppletPackageName: sourceAppletPackageName || undefined,
+        sourceAppletName: sourceAppletName || undefined,
+      })
+      const report = buildReportDetails({
+        actualBehavior: description,
+        userSeverity: severityRating as 1 | 2 | 3 | 4 | 5,
+        contactEmail: isApplePrivateRelay && email.trim() ? email.trim() : undefined,
+      })
+
+      console.log("Bug report submitted:", JSON.stringify({trigger, report}, null, 2))
+
+      const submitRes = await submitBugReport({trigger, report, context: reportContext}, {screenshots})
+
+      if (!submitRes.ok) {
+        setIsSubmitting(false)
+        console.error("Error creating bug report:", submitRes.error)
+        showAlert(translate("common:error"), translate("feedback:errorSendingFeedback"), [
+          {
+            text: translate("common:ok"),
+            onPress: () => {
+              goBack()
+            },
+          },
+        ])
+        return
+      }
+      reportId = submitRes.reportId
+    } else {
+      const feedbackPayload = {
+        type: feedbackType,
+        message: feedbackText.trim(),
+        experienceRating: experienceRating ?? undefined,
+        ...(isApplePrivateRelay && email.trim() && {contactEmail: email.trim()}),
+      }
+
+      console.log("Feedback submitted:", JSON.stringify(feedbackPayload, null, 2))
+      try {
+        const submitRes = await engine.reports.submit({
+          kind: "feedback",
+          feedback: feedbackPayload,
+          context: reportContext,
+        })
+        if (submitRes.status !== "submitted") {
+          setIsSubmitting(false)
+          console.error("Error sending feedback:", submitRes)
+          showAlert(translate("common:error"), translate("feedback:errorSendingFeedback"), [
+            {
+              text: translate("common:ok"),
+              onPress: () => {
+                void goBack()
+              },
+            },
+          ])
+          return
+        }
+        reportId = submitRes.reportId
+      } catch (error) {
+        setIsSubmitting(false)
+        console.error("Error sending feedback:", error)
+        showAlert(translate("common:error"), translate("feedback:errorSendingFeedback"), [
+          {
+            text: translate("common:ok"),
+            onPress: () => {
+              void goBack()
+            },
+          },
+        ])
+        return
+      }
+    }
+
+    setIsSubmitting(false)
+
+    // Clear form
+    setFeedbackText("")
+    setDescription("")
+    setSeverityRating(null)
+    setExperienceRating(null)
+    setScreenshots([])
+
+    // Show thank you message
+    showAlert(translate("feedback:thankYou"), translate("feedback:reportReceived", {reportId}), [
+      {
+        text: translate("feedback:copyReportId"),
+        onPress: () => {
+          void Clipboard.setStringAsync(reportId)
+            .then(() => goBack())
+            .catch(() => {
+              showAlert(translate("common:error"), `${translate("feedback:copyReportIdFailed")}\n\n${reportId}`)
+            })
+        },
+      },
+      {
+        text: translate("common:ok"),
+        onPress: () => {
+          void goBack()
+
+          // If user rated highly, prompt for app store rating after a delay
+          if (shouldPromptAppRating && reviewUrl) {
+            setTimeout(() => {
+              showAlert(translate("feedback:rateApp"), translate("feedback:rateAppMessage"), [
+                {text: translate("feedback:notNow"), style: "cancel"},
+                {
+                  text: translate("feedback:rateNow"),
+                  onPress: () => {
+                    Linking.openURL(reviewUrl)
+                  },
+                },
+              ])
+            }, 500)
+          }
+        },
+      },
+    ])
+  }
+
+  const isFormValid = (): boolean => {
+    // Require email for Apple private relay users
+    if (isApplePrivateRelay && !email.trim().includes("@")) {
+      return false
+    }
+    if (feedbackType === "bug") {
+      return !!(description.trim() && severityRating !== null)
+    } else {
+      return !!(feedbackText.trim() && experienceRating !== null)
+    }
+  }
+
+  return (
+    <Screen preset="fixed" ref={viewShotRef} safeAreaEdges={["top", "bottom"]}>
+      <View className="h-12 justify-center">
+        <Text tx="feedback:giveFeedback" className="text-xl text-foreground" />
+      </View>
+      <ScrollView
+        className="pt-6 -mx-6 px-6"
+        contentContainerClassName="flex-grow pb-12"
+        keyboardShouldPersistTaps="handled">
+        <View className="gap-6">
+          <View>
+            <View className="flex-row items-center mb-2 gap-1.5">
+              <Text className="text-sm font-semibold text-foreground">{translate("feedback:type")}</Text>
+            </View>
+            <RadioGroup
+              options={[
+                {value: "bug", label: translate("feedback:bugReport")},
+                {value: "feature", label: translate("feedback:featureRequest")},
+              ]}
+              value={feedbackType}
+              onValueChange={(value) => setFeedbackType(value as "bug" | "feature")}
+            />
+          </View>
+
+          {isApplePrivateRelay && (
+            <View>
+              <View className="flex-row items-center mb-2 gap-1.5">
+                <Text className="text-sm font-semibold text-foreground">{translate("feedback:emailOptional")}</Text>
+                <Pressable
+                  hitSlop={10}
+                  onPress={() =>
+                    showAlert(translate("feedback:emailOptional"), translate("feedback:emailInfoMessage"), [
+                      {text: translate("common:ok")},
+                    ])
+                  }>
+                  <Icon name="info-circle" size={16} color={theme.colors.muted_foreground} />
+                </Pressable>
+              </View>
+              <TextInput
+                className="bg-background border border-border rounded-xl p-4 text-base text-foreground"
+                value={email}
+                onChangeText={setEmail}
+                placeholder={translate("feedback:email")}
+                placeholderTextColor={theme.colors.muted_foreground}
+                keyboardType="email-address"
+                autoCapitalize="none"
+              />
+            </View>
+          )}
+
+          {feedbackType === "bug" ? (
+            <>
+              <View>
+                <Text className="text-sm font-semibold text-foreground mb-2">{translate("feedback:description")}</Text>
+                <TextInput
+                  className="bg-background border border-border rounded-xl p-4 text-base text-foreground min-h-[120px]"
+                  multiline
+                  numberOfLines={4}
+                  testID="feedback.description"
+                  accessibilityLabel={translate("feedback:description")}
+                  placeholder={translate("feedback:descriptionPlaceholder")}
+                  placeholderTextColor={theme.colors.muted_foreground}
+                  value={description}
+                  onChangeText={setDescription}
+                  textAlignVertical="top"
+                />
+              </View>
+
+              <View>
+                <Text className="text-sm font-semibold text-foreground mb-2">
+                  {translate("feedback:severityRating")}
+                </Text>
+                <Text className="text-xs text-muted-foreground mb-3">{translate("feedback:ratingScale")}</Text>
+                <RatingButtons value={severityRating} onValueChange={setSeverityRating} />
+              </View>
+
+              {/* Screenshots Section */}
+              <View>
+                <Text className="text-sm font-semibold text-foreground mb-2">{translate("feedback:screenshots")}</Text>
+                <Text className="text-xs text-muted-foreground mb-3">{translate("feedback:screenshotsHint")}</Text>
+
+                {/* Screenshot Thumbnails */}
+                {screenshots.length > 0 && (
+                  <View className="flex-row flex-wrap gap-2 mb-3">
+                    {screenshots.map((image, index) => (
+                      <View key={image.uri} className="relative">
+                        <Image source={{uri: image.uri}} className="w-20 h-20 rounded-lg" resizeMode="cover" />
+                        <Pressable
+                          onPress={() => removeScreenshot(index)}
+                          className="absolute -top-2 -right-2 bg-destructive rounded-full w-6 h-6 items-center justify-center">
+                          <Text className="text-white text-xs font-bold">X</Text>
+                        </Pressable>
+                      </View>
+                    ))}
+                  </View>
+                )}
+
+                {/* Add Screenshot Button */}
+                {screenshots.length < MAX_SCREENSHOTS && (
+                  <Pressable
+                    onPress={pickScreenshots}
+                    className="border-2 border-dashed border-border rounded-xl p-4 items-center justify-center">
+                    <Text className="text-muted-foreground">
+                      {screenshots.length === 0 ? translate("feedback:addScreenshots") : translate("feedback:addMore")}
+                    </Text>
+                    <Text className="text-xs text-muted-foreground mt-1">
+                      {screenshots.length}/{MAX_SCREENSHOTS}
+                    </Text>
+                  </Pressable>
+                )}
+              </View>
+            </>
+          ) : (
+            <>
+              <View>
+                <Text className="text-sm font-semibold text-foreground mb-2">
+                  {translate("feedback:feedbackLabel")}
+                </Text>
+                <TextInput
+                  className="bg-background border border-border rounded-xl p-4 text-base text-foreground min-h-[120px]"
+                  multiline
+                  numberOfLines={6}
+                  placeholder={translate("feedback:shareThoughts")}
+                  placeholderTextColor={theme.colors.muted_foreground}
+                  value={feedbackText}
+                  onChangeText={setFeedbackText}
+                  textAlignVertical="top"
+                />
+              </View>
+
+              <View>
+                <Text className="text-sm font-semibold text-foreground mb-2">
+                  {translate("feedback:experienceRating")}
+                </Text>
+                <Text className="text-xs text-muted-foreground mb-3">{translate("feedback:ratingScale")}</Text>
+                <StarRating value={experienceRating} onValueChange={setExperienceRating} />
+              </View>
+            </>
+          )}
+        </View>
+        <View className="flex-1 min-h-6" />
+        <Button
+          testID="feedback.submit"
+          text={
+            isSubmitting ? "" : feedbackType === "bug" ? translate("feedback:continue") : translate("feedback:submit")
+          }
+          onPress={handleSubmitFeedback}
+          disabled={!isFormValid() || isSubmitting}
+          preset="primary">
+          {isSubmitting && <ActivityIndicator color={theme.colors.background} />}
+        </Button>
+      </ScrollView>
+    </Screen>
+  )
+}

@@ -1,11 +1,35 @@
+# MCU Client exceptions - allow build directories for embedded projects
+!mcu_client/**/build/
+!mcu_client/**/include/
+!mcu_client/**/lib/
+!mcu_client/**/*.so
+!mcu_client/**/*.a
+!mcu_client/**/*.lib
+!mcu_client/**/*.o
+!mcu_client/**/*.obj
+
+# ESP32 PlatformIO directories
+mcu_client/esp32_ble_simulator/.pio/
+mcu_client/**/esp32**/.pio/
+
 local/*
+imx681_mipi_raw/
+K900Server_mentra/
 K900_server_sdk/*
 AugmentOS-Cloud-Example-App/*
 RtmpStreamExampleBasic/*
 server/config.json
 K900_server_sdk/*
+K900_android_sdk/*
 K900Server_open/*
+K900Server_mentra/*
+k900_android_sdk/*
+K900ServerPlus/*
+K900_server/*
 .claude/*
+!.claude/skills
+!.claude/agents/
+.claude/agents/*
 aar_extract/*
 aar-extract/*
 temp_extract/*
@@ -16,9 +40,12 @@ asg_client/app/libs/temp_check/*
 .vscode/
 .zed/
 node_modules/
-build/
+# React/Web build directories (not MCU builds)
+**/node_modules/**/build/
+web-build/
 .DS_Store
 *.tgz
+# Pinned publishing tools for the first-party miniapp Store action.
 my-app*
 template/src/__tests__/__snapshots__/
 lerna-debug.log
@@ -38,6 +65,11 @@ augmentos_npm/
 .docusaurus
 **/.docusaurus
 **/expo-env.d.ts
+*.tsbuildinfo
+.tsbuildinfo
+.cloud-v2-storage/
+miniapps/**/build/*.zip
+mobile/.env.*-backup
 
 ### PYTHON
 #
@@ -88,16 +120,20 @@ aiohttp/_http_writer.c
 aiohttp/_http_writer.html
 aiohttp/_websocket.c
 aiohttp/_websocket.html
+# Python virtualenv bin directories. Negation lets through real
+# `bin/` directories that ship CLI entry points (scaffolders, etc.).
 bin
-build
+!sdk/*/bin/
+# Python build directory (specific to Python projects)
+**/python/build
 coverage.xml
 develop-eggs
 dist
 docs/_build/
 eggs
 htmlcov
-include/
-lib/
+#include/
+.lib/
 man/
 nosetests.xml
 parts
@@ -112,7 +148,9 @@ virtualenv.py
 
 # Gradle files
 .gradle/
-build/
+# Android build directories (not MCU builds)
+**/android/**/build/
+**/app/build/
 
 # Local configuration file (sdk path, etc)
 local.properties
@@ -154,13 +192,14 @@ __pycache__/
 
 # Distribution / packaging
 .Python
-build/
+# Python build directories (not MCU builds)  
+**/python/**/build/
 develop-eggs/
 dist/
 downloads/
 eggs/
 .eggs/
-lib/
+.lib/
 lib64/
 parts/
 sdist/
@@ -314,6 +353,10 @@ cython_debug/
 # macos garbage
 .DS_Store
 
+# BLE photo benchmark outputs are generated locally; only the summary README is committed
+benchmarks/jpeg_quality_80_100/*/*.jpg
+benchmarks/jpeg_quality_80_100/*/*.avif
+
 # ContextualSearchEngine
 server/images/cse/
 server/package-lock.json
@@ -328,7 +371,6 @@ server/auth/serviceAccountKey.json
 .env.development
 .env.production
 .env.staging
-asg_client/StreamPackLite/
 
 
 ### iOS Large Files - XCFrameworks and Models
@@ -337,3 +379,68 @@ mobile/ios/Packages/SherpaOnnx/sherpa-onnx.xcframework/
 
 # ONNX Model files (large ML models)
 mobile/ios/Packages/SherpaOnnx/Model/*
+nicelogs.txt
+
+# mentra-miniapp install cache (built+packed zips ready to serve)
+**/.mentra/
+
+
+issues
+!cloud-v2/docs/issues/
+!cloud-v2/docs/issues/**
+
+# Local pulled text-detection debug dumps (adb / analysis artifacts)
+mobile/textdetect_debug_pulled/
+
+# Local session notes
+MEMORY.md
+# Cursor IDE local config (MCP, etc.)
+.cursor/*
+!.cursor/BUGBOT.md
+# Shared with cloud agents. Other .cursor files stay local.
+!.cursor/agents/
+.cursor/agents/*
+!.cursor/agents/plan-reviewer.md
+!.cursor/skills/
+.cursor/skills/*
+!.cursor/skills/plan-review-replan/
+!.cursor/skills/plan-review-replan/**
+
+# PR agent orchestrator local outputs
+.pr-agent/
+
+# Local agent/tooling state
+.mcp.json
+.codex/
+
+# Graphify knowledge graph output (local AST extract)
+graphify-out/
+
+# Local Cursor/agent skills
+mobile/agents/
+
+# Nested starter-kit repo (separate git history)
+Mentra-Bluetooth-SDK-Starter-Kit/
+
+# Nested Zephyr glasses client repo (separate git history)
+Mentra-Zephyr-Glasses-Client/
+
+# Navigation miniapp build output
+miniapps/navigation/build/
+
+# Downloaded bug report bundles (scripts/fetch-incident-logs.sh)
+incident-logs/
+asg_client/StreamPackLite.zip
+
+# Local temp artifacts and generated decks
+tmp/
+output/
+
+# Concrete deployment inputs are rendered from the frozen shared Cloud V2 source.
+/cloud-v2/porter.dev.yaml
+/cloud-v2/porter.staging.yaml
+/cloud-v2/porter.prod.yaml
+/cloud-v2/porter.dev.overrides.yaml
+/cloud-v2/porter.staging.overrides.yaml
+/cloud-v2/porter.prod.overrides.yaml
+/cloud-v2-rendered-config.json

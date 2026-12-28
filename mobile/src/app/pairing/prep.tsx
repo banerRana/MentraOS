@@ -1,333 +1,292 @@
-import {View, Platform, Linking, ScrollView} from "react-native"
+import {DeviceTypes, engine} from "@mentra/engine"
 import {useRoute} from "@react-navigation/native"
-import {getPairingGuide} from "@/utils/getPairingGuide"
-import {PermissionsAndroid} from "react-native"
-import {requestFeaturePermissions, PermissionFeatures} from "@/utils/PermissionsUtils"
-import {showAlert, showBluetoothAlert, showLocationAlert, showLocationServicesAlert} from "@/utils/AlertUtils"
-import {Button, Header} from "@/components/ignite"
-import {useAppTheme} from "@/utils/useAppTheme"
-import {Screen} from "@/components/ignite/Screen"
-import bridge from "@/bridge/MantleBridge"
-import {translate} from "@/i18n"
-import {useNavigationHistory} from "@/contexts/NavigationHistoryContext"
-import {SETTINGS_KEYS, useSettingsStore} from "@/stores/settings"
+import {Image, ScrollView, View} from "react-native"
+import type {ImageStyle, ViewStyle} from "react-native"
 
-// Alert handling is now done directly in PermissionsUtils.tsx
+import {MentraLivePairingFlowHost} from "@/components/pairing/MentraLivePairingFlowHost"
+import {NimoPreparation} from "@/components/pairing/NimoPreparation"
+import {MentraLogoStandalone} from "@/components/brands/MentraLogoStandalone"
+import {Button, Header, Icon, Screen, Text} from "@/components/ignite"
+import {useAppTheme} from "@/contexts/ThemeContext"
+import {useNavigationStore} from "@/stores/navigation"
+import GlassesDisplayMirror from "@/components/mirror/GlassesDisplayMirror"
+import {useState} from "react"
+import GlassesTroubleshootingModal from "@/components/glasses/GlassesTroubleshootingModal"
+import {getAr99DisplayName, getAr99ImageSource} from "@/utils/getGlassesImage"
+import {ThemedStyle} from "@/theme"
+import {preparePairingScan} from "@/utils/pairing/preparePairingScan"
+import {isGlassesModelAllowedByDeployment} from "@/services/deployment/glassesPolicy"
 
-// On Android, we'll check permissions once during the actual request process
-// This simplifies our code and avoids making redundant permission requests
-
+/** Mentra Live starts the Engine's pairing flow on its Power on page; the other models prepare here. */
 export default function PairingPrepScreen() {
   const route = useRoute()
-  const {theme} = useAppTheme()
-  const {glassesModelName} = route.params as {glassesModelName: string}
-  const {goBack, push, clearHistoryAndGoHome} = useNavigationHistory()
-  // React.useEffect(() => {
-  //   const unsubscribe = navigation.addListener('beforeRemove', (e) => {
-  //     const actionType = e.data?.action?.type;
-  //   });
+  const {deviceModel} = route.params as {deviceModel: string}
+  if (deviceModel === DeviceTypes.LIVE) return <MentraLivePairingFlowHost initialPage="prep" />
+  return <OtherGlassesPrepScreen />
+}
 
-  //   return unsubscribe;
-  // }, [navigation]);
-
-  // React.useEffect(() => {
-  // }, [glassesModelName]);
+function OtherGlassesPrepScreen() {
+  const route = useRoute()
+  const {deviceModel, ar99ProjectName} = route.params as {deviceModel: string; ar99ProjectName?: string}
+  const displayName = deviceModel === DeviceTypes.AR99 ? getAr99DisplayName(ar99ProjectName) : deviceModel
+  const {goBack, push, clearHistoryAndGoHome} = useNavigationStore.getState()
+  const {themed} = useAppTheme()
 
   const advanceToPairing = async () => {
-    if (glassesModelName == null || glassesModelName == "") {
-      console.log("SOME WEIRD ERROR HERE")
+    if (!isGlassesModelAllowedByDeployment(deviceModel, ar99ProjectName)) {
+      goBack()
       return
     }
-
-    // Always request Bluetooth permissions - required for Android 14+ foreground service
-    let needsBluetoothPermissions = true
-    // we don't need bluetooth permissions for simulated glasses
-    if (glassesModelName.startsWith("Simulated") && Platform.OS === "ios") {
-      needsBluetoothPermissions = false
-    }
-
-    try {
-      // Check for Android-specific permissions
-      if (Platform.OS === "android") {
-        // Android-specific Phone State permission - request for ALL glasses including simulated
-        console.log("Requesting PHONE_STATE permission...")
-        const phoneStateGranted = await requestFeaturePermissions(PermissionFeatures.PHONE_STATE)
-        console.log("PHONE_STATE permission result:", phoneStateGranted)
-
-        if (!phoneStateGranted) {
-          // The specific alert for previously denied permission is already handled in requestFeaturePermissions
-          // We just need to stop the flow here
-          return
-        }
-
-        // Bluetooth permissions only for physical glasses
-        if (needsBluetoothPermissions) {
-          const bluetoothPermissions: any[] = []
-
-          // Bluetooth permissions based on Android version
-          if (typeof Platform.Version === "number" && Platform.Version < 31) {
-            // For Android 9, 10, and 11 (API 28-30), use legacy Bluetooth permissions
-            bluetoothPermissions.push(PermissionsAndroid.PERMISSIONS.BLUETOOTH || "android.permission.BLUETOOTH")
-            bluetoothPermissions.push(
-              PermissionsAndroid.PERMISSIONS.BLUETOOTH_ADMIN || "android.permission.BLUETOOTH_ADMIN",
-            )
-          }
-          if (typeof Platform.Version === "number" && Platform.Version >= 31) {
-            bluetoothPermissions.push(PermissionsAndroid.PERMISSIONS.BLUETOOTH_SCAN)
-            bluetoothPermissions.push(PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT)
-            bluetoothPermissions.push(PermissionsAndroid.PERMISSIONS.BLUETOOTH_ADVERTISE)
-
-            // Add NEARBY_DEVICES permission for Android 12+ (API 31+)
-            // Only add if the permission is defined and not null
-            if (PermissionsAndroid.PERMISSIONS.NEARBY_DEVICES != null) {
-              bluetoothPermissions.push(PermissionsAndroid.PERMISSIONS.NEARBY_DEVICES)
-            }
-          }
-
-          // Request Bluetooth permissions directly
-          if (bluetoothPermissions.length > 0) {
-            console.log("RIGHT BEFORE ASKING FOR PERMS")
-            console.log("Bluetooth permissions array:", bluetoothPermissions)
-            console.log(
-              "Bluetooth permission values:",
-              bluetoothPermissions.map(p => `${p} (${typeof p})`),
-            )
-
-            // Filter out any null/undefined permissions
-            const validBluetoothPermissions = bluetoothPermissions.filter(permission => permission != null)
-            console.log("Valid Bluetooth permissions after filtering:", validBluetoothPermissions)
-
-            if (validBluetoothPermissions.length === 0) {
-              console.warn("No valid Bluetooth permissions to request")
-              return
-            }
-
-            const results = await PermissionsAndroid.requestMultiple(validBluetoothPermissions)
-            const allGranted = Object.values(results).every(value => value === PermissionsAndroid.RESULTS.GRANTED)
-
-            // Since we now handle NEVER_ASK_AGAIN in requestFeaturePermissions,
-            // we just need to check if all are granted
-            if (!allGranted) {
-              // Check if any are NEVER_ASK_AGAIN to show proper dialog
-              const anyNeverAskAgain = Object.values(results).some(
-                value => value === PermissionsAndroid.RESULTS.NEVER_ASK_AGAIN,
-              )
-
-              if (anyNeverAskAgain) {
-                // Show "previously denied" dialog for Bluetooth
-                showAlert(
-                  translate("pairing:permissionRequired"),
-                  translate("pairing:bluetoothPermissionPreviouslyDenied"),
-                  [
-                    {
-                      text: translate("pairing:openSettings"),
-                      onPress: () => Linking.openSettings(),
-                    },
-                    {
-                      text: translate("common:cancel"),
-                      style: "cancel",
-                    },
-                  ],
-                )
-              } else {
-                // Show standard permission required dialog
-                showAlert(
-                  translate("pairing:bluetoothPermissionRequiredTitle"),
-                  translate("pairing:bluetoothPermissionRequiredMessage"),
-                  [{text: translate("common:ok")}],
-                )
-              }
-              return
-            }
-          }
-
-          // Phone state permission already requested above for all Android devices
-        } // End of Bluetooth permissions block
-      } // End of Android-specific permissions block
-
-      // Check connectivity early for iOS (permissions work differently)
-      console.log("DEBUG: needsBluetoothPermissions:", needsBluetoothPermissions, "Platform.OS:", Platform.OS)
-      if (needsBluetoothPermissions && Platform.OS === "ios") {
-        console.log("DEBUG: Running iOS connectivity check early")
-        const requirementsCheck = await bridge.checkConnectivityRequirements()
-        if (!requirementsCheck.isReady) {
-          // Show alert about missing requirements with "Turn On" button
-          switch (requirementsCheck.requirement) {
-            case "bluetooth":
-              showBluetoothAlert(
-                translate("pairing:connectionIssueTitle"),
-                requirementsCheck.message || translate("pairing:connectionIssueMessage"),
-              )
-              break
-            case "location":
-              showLocationAlert(
-                translate("pairing:connectionIssueTitle"),
-                requirementsCheck.message || translate("pairing:connectionIssueMessage"),
-              )
-              break
-            case "locationServices":
-              showLocationServicesAlert(
-                translate("pairing:connectionIssueTitle"),
-                requirementsCheck.message || translate("pairing:connectionIssueMessage"),
-              )
-              break
-            default:
-              showAlert(
-                translate("pairing:connectionIssueTitle"),
-                requirementsCheck.message || translate("pairing:connectionIssueMessage"),
-                [{text: translate("common:ok")}],
-              )
-          }
-          return
-        }
-      }
-
-      // Cross-platform permissions needed for both iOS and Android (only if connectivity check passed)
-      if (needsBluetoothPermissions) {
-        const hasBluetoothPermission = await requestFeaturePermissions(PermissionFeatures.BLUETOOTH)
-        if (!hasBluetoothPermission) {
-          showAlert(
-            translate("pairing:bluetoothPermissionRequiredTitle"),
-            translate("pairing:bluetoothPermissionRequiredMessageAlt"),
-            [{text: translate("common:ok")}],
-          )
-          return // Stop the connection process
-        }
-      }
-
-      // Request microphone permission (needed for both platforms)
-      console.log("Requesting microphone permission...")
-
-      // This now handles showing alerts for previously denied permissions internally
-      const micGranted = await requestFeaturePermissions(PermissionFeatures.MICROPHONE)
-
-      console.log("Microphone permission result:", micGranted)
-
-      if (!micGranted) {
-        // The specific alert for previously denied permission is already handled in requestFeaturePermissions
-        // We just need to stop the flow here
-        return
-      }
-
-      // Request location permission (needed for Android BLE scanning)
-      if (Platform.OS === "android") {
-        console.log("Requesting location permission for Android BLE scanning...")
-
-        // This now handles showing alerts for previously denied permissions internally
-        const locGranted = await requestFeaturePermissions(PermissionFeatures.LOCATION)
-
-        console.log("Location permission result:", locGranted)
-
-        if (!locGranted) {
-          // The specific alert for previously denied permission is already handled in requestFeaturePermissions
-          // We just need to stop the flow here
-          return
-        }
-      } else {
-        console.log("Skipping location permission on iOS - not needed after BLE fix")
-      }
-    } catch (error) {
-      console.error("Error requesting permissions:", error)
-      showAlert(translate("pairing:errorTitle"), translate("pairing:permissionsError"), [
-        {text: translate("common:ok")},
-      ])
-      return
-    }
-
-    // Check connectivity for Android after permissions are granted
-    if (needsBluetoothPermissions && Platform.OS === "android") {
-      const requirementsCheck = await bridge.checkConnectivityRequirements()
-      if (!requirementsCheck.isReady) {
-        // Show alert about missing requirements with "Turn On" button
-        switch (requirementsCheck.requirement) {
-          case "bluetooth":
-            showBluetoothAlert(
-              translate("pairing:connectionIssueTitle"),
-              requirementsCheck.message || translate("pairing:connectionIssueMessage"),
-            )
-            break
-          case "location":
-            showLocationAlert(
-              translate("pairing:connectionIssueTitle"),
-              requirementsCheck.message || translate("pairing:connectionIssueMessage"),
-            )
-            break
-          case "locationServices":
-            showLocationServicesAlert(
-              translate("pairing:connectionIssueTitle"),
-              requirementsCheck.message || translate("pairing:connectionIssueMessage"),
-            )
-            break
-          default:
-            showAlert(
-              translate("pairing:connectionIssueTitle"),
-              requirementsCheck.message || translate("pairing:connectionIssueMessage"),
-              [{text: translate("common:ok")}],
-            )
-        }
-        return
-      }
-    }
-
-    console.log("needsBluetoothPermissions", needsBluetoothPermissions)
+    const readyToScan = await preparePairingScan(deviceModel)
+    if (!readyToScan) return
 
     // skip pairing for simulated glasses:
-    if (glassesModelName.startsWith("Simulated")) {
-      await useSettingsStore.getState().setSetting(SETTINGS_KEYS.default_wearable, "Simulated Glasses")
-      bridge.sendSearchForCompatibleDeviceNames("Simulated Glasses")
-      bridge.sendConnectWearable("Simulated Glasses", "Simulated Glasses", "")
+    if (deviceModel.startsWith(DeviceTypes.SIMULATED)) {
+      await engine.glasses.connectSimulated()
       clearHistoryAndGoHome()
       return
     }
 
-    push("/pairing/scan", {glassesModelName})
+    push("/pairing/scan", {deviceModel, ar99ProjectName})
+  }
+
+  const SimulatedPairingGuide = () => {
+    return (
+      <View className="flex-1 flex-col justify-start">
+        <Text text="Preview MentraOS" className="text-2xl font-bold mb-4 text-secondary-foreground" />
+        <GlassesDisplayMirror demoText="Simulated glasses display" />
+        <Text
+          text="Experience the full power of MentraOS without physical glasses. Simulated Glasses provides a virtual display that mirrors exactly what you would see on real smart glasses."
+          className="text-sm text-secondary-foreground mt-6"
+        />
+      </View>
+    )
+  }
+
+  const MentraMach1PairingGuide = () => {
+    return (
+      <View className="flex-1 flex-col justify-start mt-6">
+        <Text
+          className="text-lg text-secondary-foreground"
+          text="1. Make sure your Mach1 is fully charged and turned on."
+        />
+        <Text
+          className="text-lg text-secondary-foreground"
+          text="2. Make sure your device is running the latest firmware by using the Vuzix Connect app."
+        />
+        <Text
+          className="text-lg text-secondary-foreground"
+          text="3. Put your Mentra Mach1 in pairing mode: hold the power button until you see the Bluetooth icon, then release."
+        />
+      </View>
+    )
+  }
+
+  const VuzixZ100PairingGuide = () => {
+    return (
+      <View className="flex-1 flex-col justify-start mt-6">
+        <Text
+          className="text-lg text-secondary-foreground"
+          text="1. Make sure your Mach1 is fully charged and turned on."
+        />
+        <Text
+          className="text-lg text-secondary-foreground"
+          text="2. Make sure your device is running the latest firmware by using the Vuzix Connect app."
+        />
+        <Text
+          className="text-lg text-secondary-foreground"
+          text="3. Put your Mentra Mach1 in pairing mode: hold the power button until you see the Bluetooth icon, then release."
+        />
+      </View>
+    )
+  }
+
+  const MentraDisplayGlassesPairingGuide = () => {
+    return (
+      <View className="flex-1 flex-col justify-start mt-6">
+        <Text text="Mentra Display" className="text-2xl font-bold mb-4 text-secondary-foreground" />
+        <Text
+          text="1. Make sure your Mentra Display is fully charged and turned on."
+          className="text-lg text-secondary-foreground"
+        />
+      </View>
+    )
+  }
+
+  const G1PairingGuide = () => {
+    const {theme} = useAppTheme()
+
+    return (
+      <ScrollView
+        className="flex-1 mt-6"
+        contentContainerStyle={{paddingBottom: theme.spacing.s6}}
+        showsVerticalScrollIndicator>
+        <View className="flex-col items-center justify-center bg-primary-foreground rounded-xl mb-6">
+          <Image source={require("../../../assets/glasses/g1.png")} resizeMode="contain" className="w-50 h-25" />
+          <Icon name="chevron-down" size={36} color={theme.colors.text} />
+          <Image
+            source={require("../../../assets/guide/image_g1_pair.png")}
+            resizeMode="contain"
+            className="w-62 h-38"
+          />
+        </View>
+
+        <View style={{justifyContent: "flex-start", flexDirection: "column"}}>
+          <Text tx="pairing:instructions" className="text-2xl font-bold mb-4 text-secondary-foreground" />
+          <Text
+            className="text-lg text-secondary-foreground"
+            text="1. Disconnect your G1 from within the Even Realities app, or uninstall the Even Realities app"
+          />
+          <Text
+            className="text-lg text-secondary-foreground"
+            text="2. Place your G1 in the charging case with the lid open."
+          />
+        </View>
+      </ScrollView>
+    )
+  }
+
+  const G1Buttons = () => {
+    const [showTroubleshootingModal, setShowTroubleshootingModal] = useState(false)
+    return (
+      <>
+        <View className="gap-4">
+          <Button tx="pairing:g1Ready" onPress={advanceToPairing} />
+          <Button tx="pairing:g1NotReady" preset="secondary" onPress={() => setShowTroubleshootingModal(true)} />
+        </View>
+        <GlassesTroubleshootingModal
+          isVisible={showTroubleshootingModal}
+          onClose={() => setShowTroubleshootingModal(false)}
+          deviceModel={deviceModel}
+        />
+      </>
+    )
+  }
+
+  const G2PairingGuide = () => {
+    const {theme} = useAppTheme()
+
+    return (
+      <ScrollView
+        className="flex-1 mt-6"
+        contentContainerStyle={{paddingBottom: theme.spacing.s6}}
+        showsVerticalScrollIndicator>
+        <View className="flex-col items-center justify-center bg-primary-foreground rounded-xl mb-6">
+          <Image
+            source={require("../../../assets/glasses/even_realities_g2/even_realities_g2.png")}
+            resizeMode="contain"
+            className="w-50 h-25"
+          />
+          <Icon name="chevron-down" size={36} color={theme.colors.text} />
+          <Image
+            source={require("../../../assets/guide/image_g1_pair.png")}
+            resizeMode="contain"
+            className="w-62 h-38"
+          />
+        </View>
+
+        <View style={{justifyContent: "flex-start", flexDirection: "column"}}>
+          <Text tx="pairing:instructions" className="text-2xl font-bold mb-4 text-secondary-foreground" />
+          <Text
+            className="text-lg text-secondary-foreground"
+            text="1. Disconnect your G2 from within the Even Realities app, or uninstall the Even Realities app"
+          />
+          <Text className="text-lg text-secondary-foreground" text="2. Place your G2 in the charging case." />
+        </View>
+      </ScrollView>
+    )
+  }
+
+  const G2Buttons = () => {
+    const [showTroubleshootingModal, setShowTroubleshootingModal] = useState(false)
+    return (
+      <>
+        <View className="gap-4">
+          <Button tx="pairing:g1Ready" onPress={advanceToPairing} />
+          <Button tx="pairing:g2NotReady" preset="secondary" onPress={() => setShowTroubleshootingModal(true)} />
+        </View>
+        <GlassesTroubleshootingModal
+          isVisible={showTroubleshootingModal}
+          onClose={() => setShowTroubleshootingModal(false)}
+          deviceModel={deviceModel}
+        />
+      </>
+    )
+  }
+
+  const Ar99PairingGuide = () => {
+    return (
+      <View className="flex-1 mt-6">
+        <ScrollView showsVerticalScrollIndicator={false}>
+          <View
+            className="self-center flex-col items-center justify-center bg-primary-foreground rounded-xl mb-6 overflow-hidden"
+            style={themed($ar99ImageContainer)}>
+            <Image source={getAr99ImageSource(ar99ProjectName)} resizeMode="contain" style={themed($ar99Image)} />
+          </View>
+          <Text tx="pairing:instructions" className="text-2xl font-bold mb-4 text-secondary-foreground" />
+          <Text className="text-lg text-secondary-foreground mb-2" tx="pairing:ar99Step1" />
+          <Text className="text-lg text-secondary-foreground mb-2" tx="pairing:ar99Step2" />
+        </ScrollView>
+      </View>
+    )
+  }
+
+  const renderGuide = () => {
+    switch (deviceModel) {
+      case DeviceTypes.SIMULATED:
+        return <SimulatedPairingGuide />
+      case DeviceTypes.G1:
+        return <G1PairingGuide />
+      case DeviceTypes.G2:
+        return <G2PairingGuide />
+      case DeviceTypes.MACH1:
+        return <MentraMach1PairingGuide />
+      case DeviceTypes.Z100:
+        return <VuzixZ100PairingGuide />
+      case DeviceTypes.NEX:
+        return <MentraDisplayGlassesPairingGuide />
+      case DeviceTypes.NIMO:
+        return <NimoPreparation onContinue={advanceToPairing} />
+      case DeviceTypes.AR99:
+        return <Ar99PairingGuide />
+    }
+
+    throw new Error(`Unknown model name: ${deviceModel}`)
+  }
+
+  const renderButtons = () => {
+    switch (deviceModel) {
+      case DeviceTypes.G1:
+        return <G1Buttons />
+      case DeviceTypes.G2:
+        return <G2Buttons />
+      case DeviceTypes.NIMO:
+        return null
+      default:
+        return <Button tx="common:continue" onPress={advanceToPairing} />
+    }
   }
 
   return (
-    <Screen preset="fixed" style={{paddingHorizontal: theme.spacing.md}} safeAreaEdges={["bottom"]}>
-      <Header title={glassesModelName} leftIcon="caretLeft" onLeftPress={goBack} />
-      <ScrollView style={{marginRight: -theme.spacing.md, paddingRight: theme.spacing.md}}>
-        <View style={styles.contentContainer}>{getPairingGuide(glassesModelName)}</View>
-      </ScrollView>
-      <View style={{marginBottom: theme.spacing.lg}}>
-        <Button onPress={advanceToPairing} disabled={false} tx="common:continue" />
-      </View>
+    <Screen preset="fixed" safeAreaEdges={["bottom"]} extraAndroidInsets>
+      <Header
+        title={displayName}
+        leftIcon="chevron-left"
+        onLeftPress={goBack}
+        RightActionComponent={<MentraLogoStandalone />}
+      />
+      {renderGuide()}
+      {renderButtons()}
     </Screen>
   )
 }
 
-const styles = {
-  container: {
-    flex: 1,
-  },
-  contentContainer: {
-    alignItems: "center",
-    justifyContent: "center",
-    paddingHorizontal: 20,
-  },
-  darkBackground: {
-    backgroundColor: "#1c1c1c",
-  },
-  darkText: {
-    color: "#FFFFFF",
-  },
-  glassesImage: {
-    height: 60,
-    marginTop: 20,
-    resizeMode: "contain",
-    width: 100,
-  },
-  lightBackground: {
-    backgroundColor: "#f0f0f0",
-  },
-  lightText: {
-    color: "#333333",
-  },
-  scrollViewContainer: {
-    flex: 1,
-  },
-  text: {
-    fontSize: 16,
-    marginBottom: 10,
-  },
-} as const
+const $ar99Image: ThemedStyle<ImageStyle> = () => ({
+  height: "88%",
+  width: "88%",
+})
+
+const $ar99ImageContainer: ThemedStyle<ViewStyle> = () => ({
+  height: 240,
+  width: 320,
+})

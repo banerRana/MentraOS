@@ -1,20 +1,19 @@
-import React, {useCallback, useEffect, useRef, useState} from "react"
-import {View, Text, StyleSheet, TouchableOpacity, ScrollView, TextInput, ViewStyle, TextStyle} from "react-native"
+import {Capabilities, getModelCapabilities} from "@mentra/engine"
+import {engine} from "@mentra/engine"
+import {useEffect, useState} from "react"
+import {ScrollView, TextInput, TextStyle, TouchableOpacity, View, ViewStyle} from "react-native"
 
-import bridge from "@/bridge/MantleBridge"
-import {useCoreStatus} from "@/contexts/CoreStatusProvider"
-import GlobalEventEmitter from "@/utils/GlobalEventEmitter"
-import {useAppTheme} from "@/utils/useAppTheme"
-import {ThemedStyle} from "@/theme"
-import ToggleSetting from "../settings/ToggleSetting"
+import {Text, PillButton} from "@/components/ignite"
+import ToggleSetting from "@/components/settings/ToggleSetting"
+import {RouteButton} from "@/components/ui/RouteButton"
+import {useAppTheme} from "@/contexts/ThemeContext"
+import {useNavigationStore} from "@/stores/navigation"
 import {translate} from "@/i18n/translate"
+import {SETTINGS, useSetting} from "@mentra/engine"
+import {ThemedStyle} from "@/theme"
 import showAlert from "@/utils/AlertUtils"
-import RouteButton from "@/components/ui/RouteButton"
-import {useNavigationHistory} from "@/contexts/NavigationHistoryContext"
-import {glassesFeatures} from "@/config/glassesFeatures"
-import {PillButton} from "@/components/ignite"
-import {MOCK_CONNECTION} from "@/consts"
-import {SETTINGS_KEYS, useSetting} from "@/stores/settings"
+import {MOCK_CONNECTION} from "@/utils/Constants"
+import GlobalEventEmitter from "@/utils/GlobalEventEmitter"
 
 // Nex Interface Version - Single source of truth
 export const NEX_INTERFACE_VERSION = "1.0.0"
@@ -112,7 +111,6 @@ const PatternPreview = ({imageType, imageSize, isDark = false, showDualLayout = 
           borderRadius: 12,
           marginVertical: 8,
         }}>
-        {/* Header */}
         <Text
           style={{
             fontSize: 16,
@@ -122,10 +120,10 @@ const PatternPreview = ({imageType, imageSize, isDark = false, showDualLayout = 
             marginBottom: 20,
             letterSpacing: 0.5,
           }}>
-          /// MentraOS Connected \\\
+          {/* MentraOS Connected */}
+          {"/// MentraOS Connected \\\\\\"}
         </Text>
 
-        {/* Status Line */}
         <Text
           style={{
             fontSize: 14,
@@ -255,11 +253,12 @@ interface BleCommand {
 
 export default function NexDeveloperSettings() {
   const {theme, themed} = useAppTheme()
-  const {status} = useCoreStatus()
-  const {push} = useNavigationHistory()
-  const [defaultWearable, setDefaultWearable] = useSetting(SETTINGS_KEYS.default_wearable)
+  const {push} = useNavigationStore.getState()
+  const [defaultWearable] = useSetting(SETTINGS.default_wearable.key)
+  const [glassesConnected, setGlassesConnected] = useState(() => engine.glasses.status().state === "connected")
+  const features: Capabilities = getModelCapabilities(defaultWearable)
 
-  // Mentra Nex BLE test state variables
+  // Mentra Display BLE test state variables
   const [text, setText] = useState("Hello World")
   const [positionX, setPositionX] = useState("0")
   const [positionY, setPositionY] = useState("0")
@@ -269,22 +268,32 @@ export default function NexDeveloperSettings() {
   const [commandSender, setCommandSender] = useState<BleCommand | null>(null)
   const [commandReceiver, setCommandReceiver] = useState<BleCommand | null>(null)
 
-  // Heartbeat Console state variables
-  const [lastHeartbeatSent, setLastHeartbeatSent] = useState<number | null>(null)
-  const [lastHeartbeatReceived, setLastHeartbeatReceived] = useState<number | null>(null)
+  // LC3 Audio Control — local-only dev flag synced to the Bluetooth SDK (off by default, not saved to cloud).
+  const [lc3AudioEnabled, setLc3AudioEnabled] = useSetting(SETTINGS.nex_lc3_audio_playback.key)
 
-  // LC3 Audio Control state
-  const [lc3AudioEnabled, setLc3AudioEnabled] = useState(true)
+  // Chinese captions — persisted feature flag synced to the Bluetooth SDK (off by default).
+  // When on, the Nex display skips ASCII-only sanitization so CJK text renders.
+  const [chineseCaptionsEnabled, setChineseCaptionsEnabled] = useSetting(SETTINGS.nex_chinese_captions.key)
 
-  // Get both protobuf versions from core status
-  const protobufSchemaVersion = status.core_info.protobuf_schema_version || "Unknown"
-  const glassesProtobufVersion = status.core_info.glasses_protobuf_version || "Unknown"
+  // VAD (Voice Activity Detection) — Manager defaults this off, then syncs it through BLUETOOTH_SETTING_KEYS.
+  const [vadEnabled, setVadEnabled] = useSetting<boolean>(SETTINGS.voice_activity_detection_enabled.key)
+
+  // // // Get both protobuf versions from core status
+  // const protobufSchemaVersion = status.core_info.protobuf_schema_version || "Unknown"
+  // const glassesProtobufVersion = status.core_info.glasses_protobuf_version || "Unknown"
 
   // BLE Command display state variables
   const [showFullSenderCommand, setShowFullSenderCommand] = useState(false)
   const [showFullReceiverCommand, setShowFullReceiverCommand] = useState(false)
 
-  // Mentra Nex BLE test event handlers
+  useEffect(() => {
+    setGlassesConnected(engine.glasses.status().state === "connected")
+    return engine.glasses.onStatus((status) => {
+      setGlassesConnected(status.state === "connected")
+    })
+  }, [])
+
+  // Mentra Display BLE test event handlers
   useEffect(() => {
     const handleCommandFromSender = (sender: BleCommand) => {
       console.log("handleCommandFromSender:", sender)
@@ -296,36 +305,22 @@ export default function NexDeveloperSettings() {
       setCommandReceiver(receiver)
     }
 
-    const handleHeartbeatSent = (data: {timestamp: number}) => {
-      console.log("handleHeartbeatSent:", data)
-      setLastHeartbeatSent(data.timestamp)
-    }
-
-    const handleHeartbeatReceived = (data: {timestamp: number}) => {
-      console.log("handleHeartbeatReceived:", data)
-      setLastHeartbeatReceived(data.timestamp)
-    }
-
     if (!MOCK_CONNECTION) {
       GlobalEventEmitter.on("send_command_to_ble", handleCommandFromSender)
       GlobalEventEmitter.on("receive_command_from_ble", handleCommandFromReceiver)
-      GlobalEventEmitter.on("heartbeat_sent", handleHeartbeatSent)
-      GlobalEventEmitter.on("heartbeat_received", handleHeartbeatReceived)
     }
 
     return () => {
       if (!MOCK_CONNECTION) {
         GlobalEventEmitter.removeListener("send_command_to_ble", handleCommandFromSender)
         GlobalEventEmitter.removeListener("receive_command_from_ble", handleCommandFromReceiver)
-        GlobalEventEmitter.removeListener("heartbeat_sent", handleHeartbeatSent)
-        GlobalEventEmitter.removeListener("heartbeat_received", handleHeartbeatReceived)
       }
     }
   }, [])
 
-  // Mentra Nex BLE test handlers
+  // Mentra Display BLE test handlers
   const onSendTextClick = async () => {
-    if (status.core_info.puck_connected && status.glasses_info?.model_name) {
+    if (glassesConnected) {
       if (text === "" || positionX === null || positionY === null || size === null) {
         showAlert("Please fill all the fields", "Please fill all the fields", [
           {
@@ -335,7 +330,7 @@ export default function NexDeveloperSettings() {
         ])
         return
       }
-      await bridge.sendDisplayText(text, parseInt(positionX, 0), parseInt(positionY, 0), parseInt(size, 10))
+      await engine.display.text(text, parseInt(positionX, 10), parseInt(positionY, 10), parseInt(size, 10))
     } else {
       showAlert("Please connect to the device", "Please connect to the device", [
         {
@@ -355,8 +350,9 @@ export default function NexDeveloperSettings() {
   }
 
   const onSendImageClick = async () => {
-    if (status.core_info.puck_connected && status.glasses_info?.model_name) {
-      await bridge.sendDisplayImage(selectedImageType, selectedImageSize)
+    if (glassesConnected) {
+      console.warn("sendDisplayImage not yet implemented in Bluetooth SDK API")
+      console.log("Would display image:", selectedImageType, selectedImageSize)
     } else {
       showAlert("Please connect to the device", "Please connect to the device", [
         {
@@ -369,8 +365,8 @@ export default function NexDeveloperSettings() {
   }
 
   const onClearDisplayClick = async () => {
-    if (status.core_info.puck_connected && status.glasses_info?.model_name) {
-      await bridge.sendClearDisplay()
+    if (glassesConnected) {
+      await engine.display.clear()
     } else {
       showAlert("Please connect to the device", "Please connect to the device", [
         {
@@ -382,18 +378,21 @@ export default function NexDeveloperSettings() {
     }
   }
 
-  const onLc3AudioToggle = async (enabled: boolean) => {
+  // These toggles persist to the settings store, which auto-syncs the flag to Bluetooth settings
+  // (BLUETOOTH_SETTING_KEYS) where native applies the behavior change.
+  const onLc3AudioToggle = (enabled: boolean) => {
     setLc3AudioEnabled(enabled)
-    if (status.core_info.puck_connected && status.glasses_info?.model_name) {
-      await bridge.setLc3AudioEnabled(enabled)
-    }
   }
 
-  // Helper function to format timestamps
-  const formatTimestamp = (timestamp: number | null): string => {
-    if (!timestamp) return "Never"
-    const date = new Date(timestamp)
-    return date.toLocaleTimeString()
+  const onChineseCaptionsToggle = (enabled: boolean) => {
+    setChineseCaptionsEnabled(enabled)
+  }
+
+  const onVadToggle = async (enabled: boolean) => {
+    const result = await setVadEnabled(enabled)
+    if (result.is_error()) {
+      showAlert("VAD setting failed", result.error.message || "Please try again.", [{text: "OK"}])
+    }
   }
 
   return (
@@ -407,32 +406,34 @@ export default function NexDeveloperSettings() {
           </Text>
           <View style={themed($versionContainer)}>
             <Text style={themed($versionBadge)}>Interface v{NEX_INTERFACE_VERSION}</Text>
-            <Text style={themed($protobufVersionBadge)}>App Protobuf {protobufSchemaVersion.split(" | ")[0]}</Text>
+            {/* <Text style={themed($protobufVersionBadge)}>App Protobuf {protobufSchemaVersion.split(" | ")[0]}</Text>
             <Text style={themed($glassesProtobufVersionBadge)}>
               Glasses Protobuf {glassesProtobufVersion.split(" | ")[0]}
-            </Text>
+            </Text> */}
           </View>
         </View>
 
         {/* Screen Settings for binocular glasses */}
-        {defaultWearable && glassesFeatures[defaultWearable]?.binocular && (
+        {defaultWearable && features?.display?.count && features?.display?.count > 1 && (
           <View style={themed($settingsGroup)}>
             <Text style={themed($sectionTitle)}>Display Settings</Text>
             <RouteButton
               label={translate("settings:screenSettings")}
               subtitle={translate("settings:screenDescription")}
-              onPress={() => push("/settings/screen")}
+              onPress={() => push("/miniapps/settings/position")}
             />
           </View>
         )}
 
         {/* Mentra Nex BLE Test Section - Only show when connected to Mentra Nex */}
-        {status.glasses_info?.model_name === "Mentra Nex" && status.core_info.puck_connected ? (
+        {defaultWearable === "Mentra Display" ? (
           <>
             {/* Custom Display Text Settings */}
             <View style={themed($settingsGroup)}>
               <Text style={themed($sectionTitle)}>Custom Display Text</Text>
-              <Text style={themed($description)}>Set the display text for the Mentra Nex with text, x, y and size</Text>
+              <Text style={themed($description)}>
+                Set the display text for the Mentra Display with text, x, y and size
+              </Text>
 
               <TextInput
                 style={themed($textInput)}
@@ -517,7 +518,7 @@ export default function NexDeveloperSettings() {
                     {label: "32×32", value: "32x32"},
                     {label: "160×160", value: "160x160"},
                     {label: "240×240", value: "240x240"},
-                  ].map(size => (
+                  ].map((size) => (
                     <PillButton
                       key={size.value}
                       text={size.label}
@@ -537,7 +538,7 @@ export default function NexDeveloperSettings() {
                     {label: "Pattern", value: "pattern"},
                     {label: "Checkerboard", value: "checkerboard"},
                     {label: "Solid Color", value: "solid"},
-                  ].map(image => (
+                  ].map((image) => (
                     <PillButton
                       key={image.value}
                       text={image.label}
@@ -658,53 +659,48 @@ export default function NexDeveloperSettings() {
 
               <ToggleSetting
                 label="LC3 Audio Playback"
-                subtitle="Play audio received from glasses through LC3 codec"
+                subtitle="Play audio received from glasses through LC3 codec (off by default)"
                 value={lc3AudioEnabled}
                 onValueChange={onLc3AudioToggle}
-                containerStyle={$toggleContainer}
               />
             </View>
 
-            {/* Ping-Pong Console */}
+            {/* Chinese Captions */}
             <View style={themed($settingsGroup)}>
-              <Text style={themed($sectionTitle)}>💓 Ping-Pong Console</Text>
-              <Text style={themed($description)}>Monitor ping-pong communication with Mentra Nex glasses</Text>
-
-              <Text style={themed($label)}>🏓 Last Pong Sent:</Text>
-              <Text style={themed($timestampText)}>Time: {formatTimestamp(lastHeartbeatSent)}</Text>
-
-              <Text style={[themed($label), $topMargin]}>🏓 Last Ping Received:</Text>
-              <Text style={themed($timestampText)}>Time: {formatTimestamp(lastHeartbeatReceived)}</Text>
-
-              <Text style={[themed($label), $topMargin]}>Ping-Pong Health:</Text>
-              <Text
-                style={[
-                  themed($timestampText),
-                  {
-                    color:
-                      lastHeartbeatReceived && Date.now() - lastHeartbeatReceived < 45000
-                        ? theme.colors.palette.primary500
-                        : theme.colors.error,
-                  },
-                ]}>
-                {lastHeartbeatReceived
-                  ? Date.now() - lastHeartbeatReceived < 45000
-                    ? "🟢 Active (Receiving Pings)"
-                    : "🔴 Ping Timeout"
-                  : "⚪ No Pings Received"}
+              <Text style={themed($sectionTitle)}>🈶 Chinese Captions</Text>
+              <Text style={themed($description)}>
+                Allow non-ASCII (Chinese/CJK) characters in display text. When off, text is sanitized to ASCII before
+                being sent to the glasses.
               </Text>
-              {lastHeartbeatSent && lastHeartbeatReceived && (
-                <Text style={themed($timestampText)}>
-                  Response Time: {Math.abs(lastHeartbeatSent - lastHeartbeatReceived)}ms
-                </Text>
-              )}
+
+              <ToggleSetting
+                label="Chinese Captions"
+                subtitle="Render CJK text on glasses instead of stripping it (off by default)"
+                value={chineseCaptionsEnabled}
+                onValueChange={onChineseCaptionsToggle}
+              />
+            </View>
+
+            {/* Voice Activity Detection */}
+            <View style={themed($settingsGroup)}>
+              <Text style={themed($sectionTitle)}>🎤 Voice Activity Detection</Text>
+              <Text style={themed($description)}>
+                Toggle on-glasses VAD. Sends the set_vad_enabled protobuf command to the glasses.
+              </Text>
+
+              <ToggleSetting
+                label="VAD Enabled"
+                subtitle="When off, glasses stream mic audio continuously (no VAD gating)"
+                value={vadEnabled}
+                onValueChange={onVadToggle}
+              />
             </View>
           </>
         ) : (
           <View style={themed($settingsGroup)}>
-            <Text style={themed($sectionTitle)}>Mentra Nex Required</Text>
+            <Text style={themed($sectionTitle)}>Mentra Display Required</Text>
             <Text style={themed($description)}>
-              Connect to Mentra Nex glasses to access BLE testing tools and advanced developer features.
+              Connect to Mentra Display glasses to access BLE testing tools and advanced developer features.
             </Text>
           </View>
         )}
@@ -720,15 +716,15 @@ const $container: ThemedStyle<ViewStyle> = () => ({
 })
 
 const $content: ThemedStyle<ViewStyle> = ({spacing}) => ({
-  padding: spacing.md,
-  gap: spacing.md,
+  padding: spacing.s4,
+  gap: spacing.s4,
 })
 
 const $headerSection: ThemedStyle<ViewStyle> = ({colors, spacing}) => ({
   backgroundColor: colors.background,
-  paddingVertical: spacing.lg,
-  paddingHorizontal: spacing.md,
-  borderRadius: spacing.md,
+  paddingVertical: spacing.s6,
+  paddingHorizontal: spacing.s4,
+  borderRadius: spacing.s4,
   borderWidth: 2,
   borderColor: colors.border,
   alignItems: "center",
@@ -751,9 +747,9 @@ const $subtitle: ThemedStyle<TextStyle> = ({colors}) => ({
 
 const $settingsGroup: ThemedStyle<ViewStyle> = ({colors, spacing}) => ({
   backgroundColor: colors.background,
-  paddingVertical: spacing.md,
-  paddingHorizontal: spacing.md,
-  borderRadius: spacing.md,
+  paddingVertical: spacing.s4,
+  paddingHorizontal: spacing.s4,
+  borderRadius: spacing.s4,
   borderWidth: 2,
   borderColor: colors.border,
 })
@@ -768,7 +764,7 @@ const $sectionTitle: ThemedStyle<TextStyle> = ({colors}) => ({
 const $description: ThemedStyle<TextStyle> = ({colors, spacing}) => ({
   color: colors.textDim,
   fontSize: 14,
-  marginBottom: spacing.sm,
+  marginBottom: spacing.s3,
   lineHeight: 20,
 })
 
@@ -787,7 +783,7 @@ const $textInput: ThemedStyle<TextStyle> = ({colors}) => ({
   fontSize: 14,
   marginBottom: 12,
   backgroundColor: colors.background,
-  borderColor: colors.inputBorderHighlight,
+  borderColor: colors.border,
   color: colors.text,
 })
 
@@ -897,9 +893,9 @@ const $spacer: ViewStyle = {
 }
 
 const $versionContainer: ThemedStyle<ViewStyle> = ({spacing}) => ({
-  marginTop: spacing.md,
+  marginTop: spacing.s4,
   alignItems: "center",
-  gap: spacing.xs,
+  gap: spacing.s2,
 })
 
 const $versionBadge: ThemedStyle<TextStyle> = ({colors, spacing}) => ({
@@ -907,38 +903,38 @@ const $versionBadge: ThemedStyle<TextStyle> = ({colors, spacing}) => ({
   color: colors.palette.primary600,
   fontSize: 12,
   fontWeight: "600",
-  paddingHorizontal: spacing.sm,
-  paddingVertical: spacing.xs,
-  borderRadius: spacing.xs,
+  paddingHorizontal: spacing.s3,
+  paddingVertical: spacing.s2,
+  borderRadius: spacing.s2,
   borderWidth: 1,
   borderColor: colors.palette.primary300,
   overflow: "hidden",
 })
 
-const $protobufVersionBadge: ThemedStyle<TextStyle> = ({colors, spacing}) => ({
-  backgroundColor: colors.palette.neutral100,
-  color: colors.palette.neutral600,
-  fontSize: 12,
-  fontWeight: "600",
-  paddingHorizontal: spacing.sm,
-  paddingVertical: spacing.xs,
-  borderRadius: spacing.xs,
-  borderWidth: 1,
-  borderColor: colors.palette.neutral300,
-  overflow: "hidden",
-  fontFamily: "monospace",
-})
+// const $protobufVersionBadge: ThemedStyle<TextStyle> = ({colors, spacing}) => ({
+//   backgroundColor: colors.palette.neutral100,
+//   color: colors.palette.neutral600,
+//   fontSize: 12,
+//   fontWeight: "600",
+//   paddingHorizontal: spacing.s3,
+//   paddingVertical: spacing.s2,
+//   borderRadius: spacing.s2,
+//   borderWidth: 1,
+//   borderColor: colors.palette.neutral300,
+//   overflow: "hidden",
+//   fontFamily: "monospace",
+// })
 
-const $glassesProtobufVersionBadge: ThemedStyle<TextStyle> = ({colors, spacing}) => ({
-  backgroundColor: colors.palette.accent100,
-  color: colors.palette.accent500,
-  fontSize: 12,
-  fontWeight: "600",
-  paddingHorizontal: spacing.sm,
-  paddingVertical: spacing.xs,
-  borderRadius: spacing.xs,
-  borderWidth: 1,
-  borderColor: colors.palette.accent300,
-  overflow: "hidden",
-  fontFamily: "monospace",
-})
+// const $glassesProtobufVersionBadge: ThemedStyle<TextStyle> = ({colors, spacing}) => ({
+//   backgroundColor: colors.palette.accent100,
+//   color: colors.palette.accent500,
+//   fontSize: 12,
+//   fontWeight: "600",
+//   paddingHorizontal: spacing.s3,
+//   paddingVertical: spacing.s2,
+//   borderRadius: spacing.s2,
+//   borderWidth: 1,
+//   borderColor: colors.palette.accent300,
+//   overflow: "hidden",
+//   fontFamily: "monospace",
+// })

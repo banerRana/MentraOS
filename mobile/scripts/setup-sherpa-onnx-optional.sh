@@ -31,22 +31,21 @@ err() { echo -e "${RED}$1${NC}"; }
 SCRIPT_DIR="$( pwd )"
 cd "$SCRIPT_DIR"
 
-if [[ ! -d "ios" || ! -d "../android_core" ]]; then
+if [[ ! -d "ios" ]]; then
   err "❌ Run this script from the AugmentOS/mobile directory"
   exit 1
 fi
 
 IOS_PKG_DIR="ios/Packages/SherpaOnnx"
 IOS_MODEL_DIR="$IOS_PKG_DIR/Model"
-ANDROID_ASSETS_DIR="../android_core/app/src/main/assets/sherpa_onnx"
 TMP_DIR=".sherpa_tmp"
 
-mkdir -p "$IOS_MODEL_DIR" "$ANDROID_ASSETS_DIR" "$TMP_DIR"
+mkdir -p "$IOS_MODEL_DIR" "$TMP_DIR"
 
 #################################
 # 1. Download XCFramework (iOS) #
 #################################
-XCF_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.12.8/sherpa-onnx-v1.12.8-ios.tar.bz2"
+XCF_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.2/sherpa-onnx-v1.13.2-ios.tar.bz2"
 if [[ ! -d "$IOS_PKG_DIR/sherpa-onnx.xcframework" ]]; then
   msg "📥 Downloading Sherpa-ONNX XCFramework …"
   curl -L "$XCF_URL" -o "$TMP_DIR/xcf.tar.bz2"

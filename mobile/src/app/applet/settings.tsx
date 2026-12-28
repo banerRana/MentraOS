@@ -1,67 +1,42 @@
-// src/AppSettings.tsx
-import React, {useEffect, useState, useMemo, useLayoutEffect, useCallback, useRef} from "react"
-import {
-  View,
-  Text,
-  StyleSheet,
-  TouchableOpacity,
-  ScrollView,
-  ViewStyle,
-  TextStyle,
-  Animated,
-  BackHandler,
-  KeyboardAvoidingView,
-  Platform,
-} from "react-native"
-import {useSafeAreaInsets} from "react-native-safe-area-context"
-import GroupTitle from "@/components/settings/GroupTitle"
-import ToggleSetting from "@/components/settings/ToggleSetting"
-import TextSettingNoSave from "@/components/settings/TextSettingNoSave"
-import SliderSetting from "@/components/settings/SliderSetting"
-import SelectSetting from "@/components/settings/SelectSetting"
-import MultiSelectSetting from "@/components/settings/MultiSelectSetting"
-import TitleValueSetting from "@/components/settings/TitleValueSetting"
-import LoadingOverlay from "@/components/misc/LoadingOverlay"
-import restComms from "@/managers/RestComms"
-import FontAwesome from "react-native-vector-icons/FontAwesome"
-import GlobalEventEmitter from "@/utils/GlobalEventEmitter"
-import {useAppStatus} from "@/contexts/AppletStatusProvider"
-import AppIcon from "@/components/misc/AppIcon"
-import SelectWithSearchSetting from "@/components/settings/SelectWithSearchSetting"
-import NumberSetting from "@/components/settings/NumberSetting"
-import TimeSetting from "@/components/settings/TimeSetting"
-import SettingsSkeleton from "@/components/misc/SettingsSkeleton"
-import {useFocusEffect, useLocalSearchParams} from "expo-router"
-import {useAppTheme} from "@/utils/useAppTheme"
-import {Header, Screen, PillButton} from "@/components/ignite"
-import {ThemedStyle} from "@/theme"
-import {useNavigationHistory} from "@/contexts/NavigationHistoryContext"
-import ActionButton from "@/components/ui/ActionButton"
-import Divider from "@/components/misc/Divider"
-import {InfoRow} from "@/components/settings/InfoRow"
-import {SettingsGroup} from "@/components/settings/SettingsGroup"
-import {showAlert} from "@/utils/AlertUtils"
-import {
-  askPermissionsUI,
-  checkPermissionsUI,
-  PERMISSION_CONFIG,
-  PermissionFeatures,
-  requestPermissionsUI,
-} from "@/utils/PermissionsUtils"
-import {translate} from "@/i18n"
-import {SETTINGS_KEYS, useSetting, useSettingsStore} from "@/stores/settings"
-import AsyncStorage from "@react-native-async-storage/async-storage"
+import {useLocalSearchParams} from "expo-router"
+import {useEffect, useMemo, useRef, useState} from "react"
+import {Animated, Platform, TextStyle, View, ViewStyle} from "react-native"
+import Toast from "react-native-toast-message"
+import {useSaferAreaInsets} from "@/contexts/SaferAreaContext"
 
+import {Header, Icon, Screen, Text} from "@/components/ignite"
+import AppIcon from "@/components/home/AppIcon"
+import LoadingOverlay from "@/components/ui/LoadingOverlay"
+import Divider from "@/components/ui/Divider"
+import InfoCardSection from "@/components/ui/InfoCard"
+import {RouteButton} from "@/components/ui/RouteButton"
+import {focusEffectPreventBack} from "@/contexts/NavigationHistoryContext"
+import {useAppTheme} from "@/contexts/ThemeContext"
+import {useNavigationStore} from "@/stores/navigation"
+import {translate} from "@/i18n"
+import {engine, useApps, useRefresh} from "@mentra/engine"
+import {hasAssignmentReason} from "@mentra/engine-host-internal"
+
+import {SYSTEM_APPS} from "@/constants/miniapps"
+import {ThemedStyle} from "@/theme"
+import {showAlert} from "@/utils/AlertUtils"
+import {blockUpdatingMiniapp} from "@/utils/miniappUpdatingAlert"
+import {captureRef} from "react-native-view-shot"
+
+// App info screen for installed (local/offline) miniapps. The Cloud V1
+// app-settings machinery that used to live here (server-fetched setting
+// controls, webview redirect, V1 uninstall endpoints) was removed with
+// Cloud V1 app end-of-life; everything on this screen is served by the
+// island app store.
 export default function AppSettings() {
-  const {packageName, appName: appNameParam, fromWebView} = useLocalSearchParams()
+  const {packageName, appName: appNameParam} = useLocalSearchParams<{packageName: string; appName?: string}>()
   const [isUninstalling, setIsUninstalling] = useState(false)
   const {theme, themed} = useAppTheme()
-  const {goBack, push, replace, navigate} = useNavigationHistory()
-  const insets = useSafeAreaInsets()
-  const hasLoadedData = useRef(false)
+  const {goBack, replaceAll} = useNavigationStore.getState()
+  const insets = useSaferAreaInsets()
 
   // Use appName from params or default to empty string
-  const [appName, setAppName] = useState(appNameParam || "")
+  const appName = appNameParam || ""
 
   // Animation values for collapsing header
   const scrollY = useRef(new Animated.Value(0)).current
@@ -71,155 +46,120 @@ export default function AppSettings() {
     extrapolate: "clamp",
   })
 
-  // State to hold the complete configuration from the server.
-  const [serverAppInfo, setServerAppInfo] = useState<any>(null)
-  // Local state to track current values for each setting.
-  const [settingsState, setSettingsState] = useState<{[key: string]: any}>({})
+  const applets = useApps()
+  const refreshApplets = useRefresh()
 
-  const {appStatus, refreshAppStatus, optimisticallyStartApp, optimisticallyStopApp, clearPendingOperation} =
-    useAppStatus()
   const appInfo = useMemo(() => {
-    return appStatus.find(app => app.packageName === packageName) || null
-  }, [appStatus, packageName])
+    return applets.find((app) => app.packageName === packageName) || null
+  }, [applets, packageName])
 
-  const SETTINGS_CACHE_KEY = (packageName: string) => `app_settings_cache_${packageName}`
-  const [settingsLoading, setSettingsLoading] = useState(true)
-  const [hasCachedSettings, setHasCachedSettings] = useState(false)
-  const [newUi, setNewUi] = useSetting(SETTINGS_KEYS.new_ui)
-
-  if (!packageName || typeof packageName !== "string") {
-    console.error("No packageName found in params")
-    return null
+  // Universal /apps/:packageName links can land here for packages that aren't
+  // installed. Once the app list has loaded and the package was NEVER found,
+  // fall back to home with a toast instead of a blank screen. `everFound` keeps
+  // the normal uninstall flow (appInfo disappears after a successful uninstall)
+  // out of this fallback.
+  const everFoundRef = useRef(false)
+  if (appInfo) {
+    everFoundRef.current = true
   }
-
-  // IMMEDIATE TACTICAL BYPASS: Check for webviewURL in app status data and redirect instantly (OLD UI ONLY)
+  // "Loaded" must come from the registry refresh completing, not from
+  // `applets.length > 0` — a user with zero installed apps would otherwise
+  // never trigger the fallback and sit on a blank screen.
+  const [appsLoaded, setAppsLoaded] = useState(applets.length > 0)
   useEffect(() => {
-    if (!newUi && appInfo?.webviewURL && fromWebView !== "true" && appInfo?.isOnline !== false) {
-      console.log("OLD UI: webviewURL detected in app status, executing immediate redirect")
-      replace("/applet/webview", {
-        webviewURL: appInfo.webviewURL,
-        appName: appName,
-        packageName: packageName,
-      })
+    let cancelled = false
+    Promise.resolve(refreshApplets()).finally(() => {
+      if (!cancelled) setAppsLoaded(true)
+    })
+    return () => {
+      cancelled = true
     }
-  }, [appInfo, fromWebView, appName, packageName, replace, newUi])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+  useEffect(() => {
+    if (appsLoaded && !appInfo && !everFoundRef.current) {
+      Toast.show({type: "error", text1: translate("appInfo:notInstalled"), text2: packageName})
+      replaceAll("/home")
+    }
+  }, [appsLoaded, appInfo, packageName, replaceAll])
 
-  useFocusEffect(
-    useCallback(() => {
-      const onBackPress = () => {
-        goBack()
-        return true
-      }
-      BackHandler.addEventListener("hardwareBackPress", onBackPress)
-      return () => {
-        BackHandler.removeEventListener("hardwareBackPress", onBackPress)
-      }
-    }, [goBack]),
-  )
+  const uninstallable = !SYSTEM_APPS.includes(packageName)
+  // A miniapp a workspace assigned shows no Uninstall anywhere on the phone, and no explanation.
+  const managed = hasAssignmentReason(packageName)
 
-  // Handle app start/stop actions with debouncing
-  const handleStartStopApp = async () => {
-    if (!appInfo) return
-
+  const viewShotRef = useRef(null)
+  const saveScreenshot = async () => {
     try {
-      if (appInfo.is_running) {
-        optimisticallyStopApp(packageName)
-        return
-      }
-
-      // If the app appears offline, confirm before proceeding
-      if (appInfo.isOnline === false) {
-        const developerName = (
-          " " +
-          ((serverAppInfo as any)?.organization?.name ||
-            (appInfo as any).orgName ||
-            (appInfo as any).developerId ||
-            "") +
-          " "
-        ).replace("  ", " ")
-        const proceed = await new Promise<boolean>(resolve => {
-          // Use the shared alert utility
-          showAlert(
-            "App is down for maintenance",
-            `${appInfo.name} appears offline. Try anyway?\n\nThe developer${developerName}needs to get their server back up and running. Please contact them for more details.`,
-            [
-              {text: translate("common:cancel"), style: "cancel", onPress: () => resolve(false)},
-              {text: "Try Anyway", onPress: () => resolve(true)},
-            ],
-            {iconName: "alert-circle-outline", iconColor: theme.colors.palette.angry500},
-          )
-        })
-        if (!proceed) return
-      }
-
-      if (!(await restComms.checkAppHealthStatus(appInfo.packageName))) {
-        showAlert(translate("errors:appNotOnlineTitle"), translate("errors:appNotOnlineMessage"), [
-          {text: translate("common:ok")},
-        ])
-        return
-      }
-
-      // ask for needed perms:
-      const result = await askPermissionsUI(appInfo, theme)
-      if (result === -1) {
-        return
-      } else if (result === 0) {
-        handleStartStopApp() // restart this function
-        return
-      }
-
-      optimisticallyStartApp(packageName)
-    } catch (error) {
-      // Refresh the app status to get the accurate state from the server
-      refreshAppStatus()
-
-      console.error(`Error ${appInfo.is_running ? "stopping" : "starting"} app:`, error)
+      const uri = await captureRef(viewShotRef, {
+        format: "jpg",
+        quality: 0.5,
+      })
+      console.log("saving screenshot for", packageName)
+      await engine.miniapps.saveScreenshot(packageName as string, uri)
+    } catch (e) {
+      console.warn("screenshot failed:", e)
     }
   }
+  const handleExit = async () => {
+    await saveScreenshot()
+    goBack()
+  }
+  focusEffectPreventBack(() => {
+    console.log("SETTINGS: focusEffectPreventBack() called")
+    // On iOS, iosDontPreventBack=true lets the native gesture handle navigation,
+    // so we only need to capture the screenshot. On Android, preventBack is still
+    // true so we must also call goBack() to navigate.
+    saveScreenshot()
+    if (Platform.OS === "android") {
+      goBack()
+    }
+  }, true)
 
   const handleUninstallApp = () => {
+    if (blockUpdatingMiniapp(packageName)) return
     console.log(`Uninstalling app: ${packageName}`)
 
     showAlert(
-      "Uninstall App",
-      `Are you sure you want to uninstall ${appInfo?.name || appName}?`,
+      translate("appSettings:uninstallApp"),
+      translate("appSettings:uninstallConfirm", {appName: appInfo?.name || appName}),
       [
         {
-          text: "Cancel",
+          text: translate("common:cancel"),
           style: "cancel",
         },
         {
-          text: "Uninstall",
+          text: translate("appSettings:uninstall"),
           style: "destructive",
           onPress: async () => {
+            if (blockUpdatingMiniapp(packageName)) return
             try {
               setIsUninstalling(true)
               // First stop the app if it's running
-              if (appInfo?.is_running) {
-                // Optimistically update UI first
-                optimisticallyStopApp(packageName)
-                await restComms.stopApp(packageName)
-                clearPendingOperation(packageName)
+              if (appInfo?.running) {
+                await engine.miniapps.stop(packageName)
+              }
+              if (blockUpdatingMiniapp(packageName)) return
+
+              // Then uninstall it via the island app store
+              const res = await engine.miniapps.uninstall(packageName)
+              if (res.is_error()) {
+                throw res.error
               }
 
-              // Then uninstall it
-              await restComms.uninstallApp(packageName)
-
-              // Show success message
-              GlobalEventEmitter.emit("SHOW_BANNER", {
-                message: `${appInfo?.name || appName} has been uninstalled successfully`,
-                type: "success",
-              })
-
-              replace("/(tabs)/home")
+              // Show success message and navigate after dismissal
+              showAlert(
+                translate("common:success"),
+                translate("appSettings:uninstalledSuccess", {appName: appInfo?.name || appName}),
+                [{text: translate("common:ok"), onPress: () => replaceAll("/home")}],
+              )
             } catch (error: any) {
               console.error("Error uninstalling app:", error)
-              clearPendingOperation(packageName)
-              refreshAppStatus()
-              GlobalEventEmitter.emit("SHOW_BANNER", {
-                message: `Error uninstalling app: ${error.message || "Unknown error"}`,
-                type: "error",
-              })
+              refreshApplets()
+              showAlert(
+                translate("common:error"),
+                translate("appSettings:uninstallError", {error: error.message || "Unknown error"}),
+                [{text: translate("common:ok")}],
+              )
             } finally {
               setIsUninstalling(false)
             }
@@ -227,367 +167,28 @@ export default function AppSettings() {
         },
       ],
       {
-        iconName: "delete-forever",
+        iconName: "trash",
         iconSize: 48,
-        iconColor: theme.colors.palette.angry600,
       },
     )
   }
-
-  const fetchUpdatedSettingsInfo = async () => {
-    // Only show skeleton if there are no cached settings
-    if (!hasCachedSettings) setSettingsLoading(true)
-    const startTime = Date.now() // For profiling
-    try {
-      const data = await restComms.getAppSettings(packageName)
-      const elapsed = Date.now() - startTime
-      console.log(`[PROFILE] getTpaSettings for ${packageName} took ${elapsed}ms`)
-      console.log("GOT TPA SETTING")
-      console.log(JSON.stringify(data))
-      // TODO: Profile backend and optimize if slow
-      // If no data is returned from the server, create a minimal app info object
-      if (!data) {
-        setServerAppInfo({
-          name: appInfo?.name || appName,
-          description: appInfo?.description || "No description available.",
-          settings: [],
-          uninstallable: true,
-        })
-        setSettingsState({})
-        setHasCachedSettings(false)
-        setSettingsLoading(false)
-        return
-      }
-      setServerAppInfo(data)
-
-      // Update appName if we got it from server
-      if (data.name) {
-        setAppName(data.name)
-      }
-
-      // Initialize local state using the "selected" property.
-      if (data.settings && Array.isArray(data.settings)) {
-        // Get cached settings to preserve user values for existing settings
-        const cached = JSON.parse((await AsyncStorage.getItem(SETTINGS_CACHE_KEY(packageName))) ?? "{}")
-        const cachedState = cached?.settingsState || {}
-
-        const initialState: {[key: string]: any} = {}
-        data.settings.forEach((setting: any) => {
-          if (setting.type !== "group") {
-            // Use cached value if it exists (user has interacted with this setting before)
-            // Otherwise use 'selected' from backend (which includes defaultValue for new settings)
-            initialState[setting.key] = setting.selected
-          }
-        })
-        setSettingsState(initialState)
-        // Cache the settings
-        AsyncStorage.setItem(
-          SETTINGS_CACHE_KEY(packageName),
-          JSON.stringify({
-            serverAppInfo: data,
-            settingsState: initialState,
-          }),
-        )
-        setHasCachedSettings(data.settings.length > 0)
-      } else {
-        setHasCachedSettings(false)
-      }
-      setSettingsLoading(false)
-
-      // TACTICAL BYPASS: Execute immediate webview redirect if webviewURL detected
-      // if (data.webviewURL && fromWebView !== "true") {
-      //   replace("/applet/webview", {
-      //     webviewURL: data.webviewURL,
-      //     appName: appName,
-      //     packageName: packageName,
-      //   })
-      //   return
-      // }
-    } catch (err) {
-      setSettingsLoading(false)
-      setHasCachedSettings(false)
-      console.error("Error fetching App settings:", err)
-      setServerAppInfo({
-        name: appInfo?.name || appName,
-        description: appInfo?.description || "No description available.",
-        settings: [],
-        uninstallable: true,
-      })
-      setSettingsState({})
-    }
-  }
-
-  // When a setting changes, update local state and send the full updated settings payload.
-  const handleSettingChange = (key: string, value: any) => {
-    setSettingsState(prevState => ({
-      ...prevState,
-      [key]: value,
-    }))
-
-    // Build an array of settings to send.
-    const updatedPayload = Object.keys(settingsState).map(settingKey => ({
-      key: settingKey,
-      value: settingKey === key ? value : settingsState[settingKey],
-    }))
-
-    restComms
-      .updateAppSetting(packageName, {key, value})
-      .then(data => {
-        console.log("Server update response:", data)
-      })
-      .catch(error => {
-        console.error("Error updating setting on server:", error)
-      })
-  }
-
-  // Render each setting.
-  const renderSetting = (setting: any, index: number) => {
-    switch (setting.type) {
-      case "group":
-        return <GroupTitle key={`group-${index}`} title={setting.title} />
-      case "toggle":
-        return (
-          <ToggleSetting
-            key={index}
-            label={setting.label}
-            value={settingsState[setting.key]}
-            onValueChange={val => handleSettingChange(setting.key, val)}
-          />
-        )
-      case "text":
-        return (
-          <TextSettingNoSave
-            key={index}
-            label={setting.label}
-            value={settingsState[setting.key]}
-            onChangeText={text => handleSettingChange(setting.key, text)}
-            settingKey={setting.key}
-          />
-        )
-      case "text_no_save_button":
-        return (
-          <TextSettingNoSave
-            key={index}
-            label={setting.label}
-            value={settingsState[setting.key]}
-            onChangeText={text => handleSettingChange(setting.key, text)}
-            settingKey={setting.key}
-          />
-        )
-      case "slider":
-        return (
-          <SliderSetting
-            key={index}
-            label={setting.label}
-            value={settingsState[setting.key]}
-            min={setting.min}
-            max={setting.max}
-            onValueChange={val =>
-              setSettingsState(prevState => ({
-                ...prevState,
-                [setting.key]: val,
-              }))
-            }
-            onValueSet={val => handleSettingChange(setting.key, val)}
-          />
-        )
-      case "select":
-        return (
-          <SelectSetting
-            key={index}
-            label={setting.label}
-            value={settingsState[setting.key]}
-            options={setting.options}
-            defaultValue={setting.defaultValue}
-            onValueChange={val => handleSettingChange(setting.key, val)}
-          />
-        )
-      case "select_with_search":
-        return (
-          <SelectWithSearchSetting
-            key={index}
-            label={setting.label}
-            value={settingsState[setting.key]}
-            options={setting.options}
-            defaultValue={setting.defaultValue}
-            onValueChange={val => handleSettingChange(setting.key, val)}
-          />
-        )
-      case "numeric_input":
-        return (
-          <NumberSetting
-            key={index}
-            label={setting.label}
-            value={settingsState[setting.key] || 0}
-            min={setting.min}
-            max={setting.max}
-            step={setting.step}
-            placeholder={setting.placeholder}
-            onValueChange={val => handleSettingChange(setting.key, val)}
-          />
-        )
-      case "time_picker":
-        return (
-          <TimeSetting
-            key={index}
-            label={setting.label}
-            value={settingsState[setting.key] || 0}
-            showSeconds={setting.showSeconds !== false}
-            onValueChange={val => handleSettingChange(setting.key, val)}
-          />
-        )
-      case "multiselect":
-        return (
-          <MultiSelectSetting
-            key={index}
-            label={setting.label}
-            values={settingsState[setting.key]}
-            options={setting.options}
-            onValueChange={vals => handleSettingChange(setting.key, vals)}
-          />
-        )
-      case "titleValue":
-        return <TitleValueSetting key={index} label={setting.label} value={setting.value} />
-      default:
-        return null
-    }
-  }
-
-  // Add header button when webviewURL exists
-  useLayoutEffect(() => {
-    if (serverAppInfo?.webviewURL) {
-      // TODO2.0:
-      // navigation.setOptions({
-      //   headerRight: () => (
-      //     <View style={{marginRight: 8}}>
-      //       <FontAwesome.Button
-      //         name="globe"
-      //         size={22}
-      //         color={isDarkTheme ? "#FFFFFF" : "#000000"}
-      //         backgroundColor="transparent"
-      //         underlayColor="transparent"
-      //         onPress={() => {
-      //           navigation.replace("AppWebView", {
-      //             webviewURL: serverAppInfo.webviewURL,
-      //             appName: appName,
-      //             packageName: packageName,
-      //             fromSettings: true,
-      //           })
-      //         }}
-      //         style={{padding: 0, margin: 0}}
-      //         iconStyle={{marginRight: 0}}
-      //       />
-      //     </View>
-      //   ),
-      // })
-    }
-  }, [serverAppInfo, packageName, appName])
-
-  // Reset hasLoadedData when packageName changes
-  useEffect(() => {
-    hasLoadedData.current = false
-  }, [packageName])
-
-  // Fetch App settings on mount
-  useEffect(() => {
-    // Skip if we've already loaded data for this packageName
-    if (hasLoadedData.current) {
-      return
-    }
-
-    let isMounted = true
-    let debounceTimeout: NodeJS.Timeout
-
-    const loadCachedSettings = async () => {
-      const cached = await useSettingsStore.getState().loadSetting(SETTINGS_CACHE_KEY(packageName))
-      if (cached && isMounted) {
-        setServerAppInfo(cached.serverAppInfo)
-        setSettingsState(cached.settingsState)
-        setHasCachedSettings(!!(cached.serverAppInfo?.settings && cached.serverAppInfo.settings.length > 0))
-        setSettingsLoading(false)
-
-        // Update appName from cached data if available
-        if (cached.serverAppInfo?.name) {
-          setAppName(cached.serverAppInfo.name)
-        }
-
-        // TACTICAL BYPASS: If webviewURL exists in cached data, execute immediate redirect
-        // if (cached.serverAppInfo?.webviewURL && fromWebView !== "true") {
-        //   replace("/applet/webview", {
-        //     webviewURL: cached.serverAppInfo.webviewURL,
-        //     appName: appName,
-        //     packageName: packageName,
-        //   })
-        //   return
-        // }
-      } else {
-        setHasCachedSettings(false)
-        setSettingsLoading(true)
-      }
-    }
-
-    // Load cached settings immediately
-    loadCachedSettings()
-
-    // Debounce fetch to avoid redundant calls
-    debounceTimeout = setTimeout(() => {
-      fetchUpdatedSettingsInfo()
-      hasLoadedData.current = true
-    }, 150)
-
-    return () => {
-      isMounted = false
-      clearTimeout(debounceTimeout)
-    }
-  }, [])
 
   if (!appInfo) {
     // Optionally, you could render a fallback error or nothing
     return null
   }
 
+  if (!packageName || typeof packageName !== "string") {
+    console.error("No packageName found in params")
+    return null
+  }
+
   return (
-    <Screen preset="fixed" safeAreaEdges={[]} style={{paddingHorizontal: theme.spacing.md}}>
+    <Screen preset="fixed" ref={viewShotRef}>
       {isUninstalling && <LoadingOverlay message={`Uninstalling ${appInfo?.name || appName}...`} />}
 
       <View>
-        <Header
-          title=""
-          leftIcon="caretLeft"
-          onLeftPress={() => {
-            if (newUi) {
-              goBack()
-              return
-            }
-
-            if (serverAppInfo?.webviewURL) {
-              replace("/applet/webview", {
-                webviewURL: serverAppInfo.webviewURL,
-                appName: appName as string,
-                packageName: packageName as string,
-                fromSettings: "true",
-              })
-              return
-            }
-            goBack()
-          }}
-          RightActionComponent={
-            !newUi && serverAppInfo?.webviewURL ? (
-              <TouchableOpacity
-                style={{marginRight: 8}}
-                onPress={() => {
-                  replace("/applet/webview", {
-                    webviewURL: serverAppInfo.webviewURL,
-                    appName: appName as string,
-                    packageName: packageName as string,
-                    fromSettings: "true",
-                  })
-                }}>
-                <FontAwesome name="globe" size={22} color={theme.colors.text} />
-              </TouchableOpacity>
-            ) : undefined
-          }
-        />
+        <Header title="" leftIcon="chevron-left" onLeftPress={handleExit} />
         <Animated.View
           style={{
             opacity: headerOpacity,
@@ -613,18 +214,14 @@ export default function AppSettings() {
         </Animated.View>
       </View>
 
-      {/* <KeyboardAvoidingView
-        behavior={Platform.OS === "ios" ? "padding" : "height"}
-        style={{flex: 1}}
-        keyboardVerticalOffset={Platform.OS === "ios" ? 0 : 20}> */}
       <Animated.ScrollView
-        style={{marginRight: -theme.spacing.md, paddingRight: theme.spacing.md}}
+        style={{marginHorizontal: -theme.spacing.s4, paddingHorizontal: theme.spacing.s4}}
         contentInsetAdjustmentBehavior="automatic"
         showsVerticalScrollIndicator={false}
         onScroll={Animated.event([{nativeEvent: {contentOffset: {y: scrollY}}}], {useNativeDriver: true})}
         scrollEventThrottle={16}
         keyboardShouldPersistTaps="handled">
-        <View style={{gap: theme.spacing.lg}}>
+        <View style={{gap: theme.spacing.s6}}>
           {/* Combined App Info and Action Section */}
           <View style={themed($topSection)}>
             <AppIcon app={appInfo} style={themed($appIconLarge)} />
@@ -632,34 +229,24 @@ export default function AppSettings() {
             <View style={themed($rightColumn)}>
               <View style={themed($textContainer)}>
                 <Text style={themed($appNameSmall)}>{appInfo.name}</Text>
-                <Text style={themed($versionText)}>{appInfo.version || "1.0.0"}</Text>
-              </View>
-              <View style={themed($buttonContainer)}>
-                <PillButton
-                  text={appInfo.is_running ? "Stop" : "Start"}
-                  onPress={handleStartStopApp}
-                  variant="icon"
-                  buttonStyle={{paddingHorizontal: theme.spacing.lg, minWidth: 80}}
-                />
+                {appInfo.version && <Text style={themed($versionText)}>{appInfo.version}</Text>}
               </View>
             </View>
           </View>
 
-          {appInfo.isOnline === false && (
+          {!appInfo.healthy && !appInfo.offline && (
             <View
               style={{
                 flexDirection: "row",
                 alignItems: "center",
-                gap: theme.spacing.xs,
+                gap: theme.spacing.s2,
                 backgroundColor: theme.colors.errorBackground,
                 borderRadius: 8,
-                paddingHorizontal: theme.spacing.sm,
-                paddingVertical: theme.spacing.xs,
+                paddingHorizontal: theme.spacing.s3,
+                paddingVertical: theme.spacing.s2,
               }}>
-              <FontAwesome name="warning" size={16} color={theme.colors.error} />
-              <Text style={{color: theme.colors.error, flex: 1}}>
-                This app appears to be offline. Some actions may not work.
-              </Text>
+              <Icon name="alert" size={16} color={theme.colors.error} />
+              <Text style={{color: theme.colors.error, flex: 1}}>{translate("appSettings:appOfflineWarning")}</Text>
             </View>
           )}
 
@@ -667,92 +254,62 @@ export default function AppSettings() {
 
           {/* Description Section */}
           <View style={themed($descriptionSection)}>
-            <Text style={themed($descriptionText)}>{appInfo.description || "No description available."}</Text>
+            <Text style={themed($descriptionText)}>{translate("appSettings:noDescription")}</Text>
           </View>
 
           <Divider variant="full" />
 
-          {/* App Instructions Section */}
-          {serverAppInfo?.instructions && (
-            <View style={themed($sectionContainer)}>
-              <Text style={themed($sectionTitle)}>About this App</Text>
-              <Text style={themed($instructionsText)}>{serverAppInfo.instructions}</Text>
-            </View>
-          )}
-
-          {/* App Settings Section */}
-          <View style={themed($settingsContainer)}>
-            {settingsLoading && (!serverAppInfo?.settings || typeof serverAppInfo.settings === "undefined") ? (
-              <SettingsSkeleton />
-            ) : serverAppInfo?.settings && serverAppInfo.settings.length > 0 ? (
-              serverAppInfo.settings.map((setting: any, index: number) =>
-                renderSetting({...setting, uniqueKey: `${setting.key}-${index}`}, index),
-              )
-            ) : (
-              <Text style={themed($noSettingsText)}>No settings available for this app</Text>
-            )}
-          </View>
-
           {/* Additional Information Section */}
           <View>
-            <Text
-              style={[
-                themed($groupTitle),
+            <Text style={themed($sectionTitleText)}>{translate("appSettings:appInfo")}</Text>
+            <InfoCardSection
+              items={[
                 {
-                  marginTop: theme.spacing.md,
-                  marginBottom: theme.spacing.xs,
-                  paddingHorizontal: theme.spacing.md,
-                  fontSize: 16,
-                  fontFamily: "Montserrat-Regular",
-                  color: theme.colors.textDim,
+                  label: translate("appSettings:appType"),
+                  value:
+                    appInfo?.type === "standard"
+                      ? translate("appSettings:foreground")
+                      : appInfo?.type === "background"
+                        ? translate("appSettings:background")
+                        : "—",
                 },
-              ]}>
-              Other
-            </Text>
-            <SettingsGroup>
-              <View style={{paddingVertical: theme.spacing.sm}}>
-                <Text style={{fontSize: 15, color: theme.colors.text}}>Additional Information</Text>
-              </View>
-              <InfoRow label="Company" value={serverAppInfo?.organization?.name || "-"} showDivider={false} />
-              <InfoRow label="Website" value={serverAppInfo?.organization?.website || "-"} showDivider={false} />
-              <InfoRow label="Contact" value={serverAppInfo?.organization?.contactEmail || "-"} showDivider={false} />
-              <InfoRow
-                label="App Type"
-                value={
-                  appInfo?.type === "standard" ? "Foreground" : appInfo?.type === "background" ? "Background" : "-"
-                }
-                showDivider={false}
-              />
-              <InfoRow label="Package Name" value={packageName} showDivider={false} />
-            </SettingsGroup>
+                {
+                  label: translate("appSettings:packageName"),
+                  value: packageName,
+                },
+              ]}
+            />
           </View>
 
           {/* Uninstall Button at the bottom */}
-          <ActionButton
-            label="Uninstall"
-            variant="destructive"
-            onPress={() => {
-              if (serverAppInfo?.uninstallable) {
-                handleUninstallApp()
-              } else {
-                showAlert("Cannot Uninstall", "This app cannot be uninstalled.", [{text: "OK", style: "default"}])
-              }
-            }}
-            disabled={!serverAppInfo?.uninstallable}
-          />
+          {!managed && (
+            <RouteButton
+              label={translate("appSettings:uninstall")}
+              preset="destructive"
+              onPress={() => {
+                if (uninstallable) {
+                  handleUninstallApp()
+                } else {
+                  showAlert(translate("appSettings:cannotUninstall"), translate("appSettings:cannotUninstallMessage"), [
+                    {text: translate("common:ok"), style: "default"},
+                  ])
+                }
+              }}
+              disabled={!uninstallable}
+            />
+          )}
 
           {/* Bottom safe area padding */}
           <View style={{height: Math.max(40, insets.bottom + 20)}} />
         </View>
       </Animated.ScrollView>
-      {/* </KeyboardAvoidingView> */}
     </Screen>
   )
 }
 
 const $topSection: ThemedStyle<ViewStyle> = ({spacing}) => ({
   flexDirection: "row",
-  gap: spacing.lg,
+  gap: spacing.s6,
   alignItems: "center",
 })
 
@@ -762,18 +319,13 @@ const $rightColumn: ThemedStyle<ViewStyle> = () => ({
 })
 
 const $textContainer: ThemedStyle<ViewStyle> = ({spacing}) => ({
-  gap: spacing.xxs,
+  gap: spacing.s1,
 })
 
-const $buttonContainer: ThemedStyle<ViewStyle> = ({spacing}) => ({
-  alignSelf: "flex-start",
-  marginTop: spacing.sm,
-})
-
-const $appIconLarge: ThemedStyle<ViewStyle> = () => ({
+const $appIconLarge: ThemedStyle<ViewStyle> = ({spacing}) => ({
   width: 90,
   height: 90,
-  borderRadius: 45, // Half of width/height for perfect circle
+  borderRadius: spacing.s6, // Squircle-friendly radius
 })
 
 const $appNameSmall: ThemedStyle<TextStyle> = ({colors}) => ({
@@ -790,26 +342,8 @@ const $versionText: ThemedStyle<TextStyle> = ({colors}) => ({
 })
 
 const $descriptionSection: ThemedStyle<ViewStyle> = ({spacing}) => ({
-  paddingVertical: spacing.xs,
-  paddingHorizontal: spacing.md,
-})
-
-const $appInfoHeader: ThemedStyle<ViewStyle> = ({colors, spacing}) => ({
-  backgroundColor: colors.background,
-  padding: spacing.md,
-  borderRadius: spacing.sm,
-  borderWidth: 1,
-  elevation: 2,
-  shadowColor: "#000",
-  shadowOffset: {width: 0, height: 2},
-  shadowOpacity: 0.1,
-  shadowRadius: spacing.xxs,
-})
-
-const $descriptionContainer: ThemedStyle<ViewStyle> = ({colors, spacing}) => ({
-  paddingTop: spacing.sm,
-  borderTopWidth: 1,
-  borderTopColor: colors.separator,
+  paddingVertical: spacing.s2,
+  paddingHorizontal: spacing.s4,
 })
 
 const $descriptionText: ThemedStyle<TextStyle> = ({colors}) => ({
@@ -819,60 +353,11 @@ const $descriptionText: ThemedStyle<TextStyle> = ({colors}) => ({
   color: colors.text,
 })
 
-const $appName: ThemedStyle<TextStyle> = ({colors, spacing}) => ({
-  fontSize: 24,
-  fontWeight: "bold",
-  fontFamily: "Montserrat-Bold",
-  marginBottom: spacing.xxs,
-  color: colors.text,
-})
-
-const $sectionContainer: ThemedStyle<ViewStyle> = ({colors, spacing}) => ({
-  borderRadius: spacing.sm,
-  borderWidth: 1,
-  padding: spacing.md,
-  elevation: 2,
-  shadowColor: "#000",
-  shadowOffset: {width: 0, height: 2},
-  shadowOpacity: 0.1,
-  shadowRadius: spacing.xxs,
-  backgroundColor: colors.background,
-  borderColor: colors.border,
-})
-
-const $sectionTitle: ThemedStyle<TextStyle> = ({colors, spacing}) => ({
-  fontSize: 18,
-  fontWeight: "bold",
-  fontFamily: "Montserrat-Bold",
-  marginBottom: spacing.sm,
-  color: colors.text,
-})
-
-const $instructionsText: ThemedStyle<TextStyle> = ({colors}) => ({
+const $sectionTitleText: ThemedStyle<TextStyle> = ({colors, spacing}) => ({
   fontSize: 14,
-  lineHeight: 22,
-  fontFamily: "Montserrat-Regular",
   color: colors.text,
+  lineHeight: 20,
+  letterSpacing: 0,
+  marginBottom: spacing.s2,
+  marginTop: spacing.s3,
 })
-
-const $settingsContainer: ThemedStyle<ViewStyle> = ({spacing}) => ({
-  gap: spacing.md,
-})
-
-const $noSettingsText: ThemedStyle<TextStyle> = ({colors, spacing}) => ({
-  fontSize: 14,
-  fontFamily: "Montserrat-Regular",
-  fontStyle: "italic",
-  textAlign: "center",
-  padding: spacing.md,
-  color: colors.textDim,
-})
-
-const $loadingContainer: ThemedStyle<ViewStyle> = ({spacing}) => ({
-  flex: 1,
-  justifyContent: "center",
-  alignItems: "center",
-  marginHorizontal: spacing.md + spacing.xxs, // 20px
-})
-
-const $groupTitle: ThemedStyle<TextStyle> = () => ({})

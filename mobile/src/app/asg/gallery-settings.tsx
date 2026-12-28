@@ -1,43 +1,41 @@
+import {getModelCapabilities} from "@mentra/engine"
 import {useState, useEffect} from "react"
 import {View, ViewStyle, TextStyle, ScrollView} from "react-native"
+
 import {Header, Screen, Text} from "@/components/ignite"
-import {useNavigationHistory} from "@/contexts/NavigationHistoryContext"
-import {useAppTheme} from "@/utils/useAppTheme"
-import {ThemedStyle} from "@/theme"
-import ToggleSetting from "@/components/settings/ToggleSetting"
-import ActionButton from "@/components/ui/ActionButton"
-import InfoSection from "@/components/ui/InfoSection"
-import RouteButton from "@/components/ui/RouteButton"
-import {gallerySettingsService} from "@/services/asg/gallerySettingsService"
-import {localStorageService} from "@/services/asg/localStorageService"
+import {GalleryCameraRollSetting} from "@/components/glasses/Gallery/GalleryCameraRollSetting"
+import InfoCardSection from "@/components/ui/InfoCard"
+import {RouteButton} from "@/components/ui/RouteButton"
+import {useAppTheme} from "@/contexts/ThemeContext"
+import {useEngineSnapshot} from "@/hooks/useEngineSnapshot"
+import {useNavigationStore} from "@/stores/navigation"
 import {translate} from "@/i18n"
+import {engine, SETTINGS, useSetting} from "@mentra/engine"
+import {cameraRollExportCoordinator, localStorageService} from "@mentra/engine-host-internal"
+import {ThemedStyle} from "@/theme"
 import showAlert from "@/utils/AlertUtils"
-import {glassesFeatures} from "@/config/glassesFeatures"
-import {SETTINGS_KEYS, useSetting} from "@/stores/settings"
 
 export default function GallerySettingsScreen() {
-  const {goBack, push} = useNavigationHistory()
+  const {goBack, push} = useNavigationStore.getState()
   const {theme, themed} = useAppTheme()
-  const [defaultWearable] = useSetting(SETTINGS_KEYS.default_wearable)
+  const [defaultWearable] = useSetting(SETTINGS.default_wearable.key)
 
-  const [autoSaveToCameraRoll, setAutoSaveToCameraRoll] = useState(true)
   const [localPhotoCount, setLocalPhotoCount] = useState(0)
   const [localVideoCount, setLocalVideoCount] = useState(0)
-  const [glassesPhotoCount, setGlassesPhotoCount] = useState(0)
-  const [glassesVideoCount, setGlassesVideoCount] = useState(0)
+  const glassesConnected =
+    useEngineSnapshot(engine.glasses.status, (onChange) => engine.glasses.onStatus(onChange)).state === "connected"
+  const {glassesGallery} = useEngineSnapshot(engine.gallery.status, (onChange) => engine.gallery.onStatus(onChange))
+
+  useEffect(() => {
+    if (glassesConnected) void engine.gallery.refreshStatus()
+  }, [glassesConnected])
   const [totalStorageSize, setTotalStorageSize] = useState(0)
   const [isLoadingStats, setIsLoadingStats] = useState(true)
 
   // Load settings and stats on mount
   useEffect(() => {
-    loadSettings()
     loadStats()
   }, [])
-
-  const loadSettings = async () => {
-    const settings = await gallerySettingsService.getSettings()
-    setAutoSaveToCameraRoll(settings.autoSaveToCameraRoll)
-  }
 
   const loadStats = async () => {
     try {
@@ -50,7 +48,7 @@ export default function GallerySettingsScreen() {
       let videos = 0
       let size = 0
 
-      fileArray.forEach(file => {
+      fileArray.forEach((file) => {
         if (file.is_video) {
           videos++
         } else {
@@ -62,23 +60,11 @@ export default function GallerySettingsScreen() {
       setLocalPhotoCount(photos)
       setLocalVideoCount(videos)
       setTotalStorageSize(size)
-
-      // Try to get glasses status from global event if available
-      // Note: This won't be real-time, just shows last known status
-      // We don't have direct access to gallery status here, so we'll show 0
-      // The real implementation would need to query this via BLE
-      setGlassesPhotoCount(0)
-      setGlassesVideoCount(0)
     } catch (error) {
       console.error("[GallerySettings] Error loading stats:", error)
     } finally {
       setIsLoadingStats(false)
     }
-  }
-
-  const handleToggleAutoSave = async (value: boolean) => {
-    setAutoSaveToCameraRoll(value)
-    await gallerySettingsService.setAutoSaveToCameraRoll(value)
   }
 
   const handleDeleteAll = async () => {
@@ -90,7 +76,16 @@ export default function GallerySettingsScreen() {
     }
 
     const itemText = totalLocalMedia === 1 ? "item" : "items"
-    const message = `This will permanently delete all ${totalLocalMedia} ${itemText} from your device. Photos saved to your camera roll will not be affected. This action cannot be undone.`
+    const notExportedCount = await cameraRollExportCoordinator.countNotExported(
+      Object.keys(await localStorageService.getDownloadedFiles()),
+    )
+    const exportWarning =
+      notExportedCount > 0
+        ? ` ${notExportedCount} ${
+            notExportedCount === 1 ? "item has" : "items have"
+          } not been confirmed in your camera roll and may be permanently lost.`
+        : " Photos and videos already saved to your camera roll will not be affected."
+    const message = `This will permanently delete all ${totalLocalMedia} ${itemText} from the Mentra App.${exportWarning} This action cannot be undone.`
 
     showAlert("Delete All Photos", message, [
       {text: translate("common:cancel"), style: "cancel"},
@@ -99,7 +94,12 @@ export default function GallerySettingsScreen() {
         style: "destructive",
         onPress: async () => {
           try {
-            await localStorageService.clearAllFiles()
+            // console.log("[GallerySettings] 🗑️ Clearing all downloaded files and sync queue")
+            await cameraRollExportCoordinator.clearLocalMedia()
+
+            engine.gallery.clearQueue()
+            // console.log("[GallerySettings] ✅ Cleared sync queue from store")
+
             showAlert("Success", "All photos deleted from device storage", [{text: translate("common:ok")}])
             loadStats() // Refresh stats
           } catch {
@@ -118,58 +118,56 @@ export default function GallerySettingsScreen() {
     return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
   }
 
+  let features = getModelCapabilities(defaultWearable)
+
   return (
-    <Screen preset="fixed" style={{paddingHorizontal: theme.spacing.md}}>
-      <Header title="Gallery Settings" leftIcon="caretLeft" onLeftPress={() => goBack()} />
-      <ScrollView>
+    <Screen preset="fixed">
+      <Header title={translate("glasses:gallerySettings")} leftIcon="chevron-left" onLeftPress={() => goBack()} />
+      <ScrollView
+        showsVerticalScrollIndicator={false}
+        style={{marginHorizontal: -theme.spacing.s4, paddingHorizontal: theme.spacing.s4}}>
         {/* Camera Settings button for glasses with configurable button */}
-        {defaultWearable && glassesFeatures[defaultWearable]?.configurableButton && (
-          <View style={themed($section)}>
+        {features?.hasButton && (
+          <View style={[themed($section), {marginTop: theme.spacing.s4}]}>
             <RouteButton
               label={translate("settings:cameraSettings")}
-              subtitle={translate("settings:cameraSettingsDescription")}
-              onPress={() => push("/settings/camera")}
+              onPress={() => push("/miniapps/settings/camera")}
             />
           </View>
         )}
 
         <View style={themed($sectionCompact)}>
-          <Text style={themed($sectionTitle)}>Automatic Sync</Text>
-
-          <ToggleSetting
-            label="Save to Camera Roll"
-            subtitle="Automatically save new photos to your device's camera roll when syncing"
-            value={autoSaveToCameraRoll}
-            onValueChange={handleToggleAutoSave}
-          />
+          <Text style={themed($sectionTitle)}>{translate("glasses:automaticSync")}</Text>
+          <GalleryCameraRollSetting />
         </View>
 
-        <View style={themed($sectionTitleOnly)}>
-          <Text style={themed($sectionTitle)}>Storage</Text>
-        </View>
+        <Text style={themed($sectionTitle)}>{translate("glasses:storageInfo")}</Text>
 
         <View style={themed($section)}>
-          <InfoSection
-            title="Gallery Statistics"
+          <InfoCardSection
             items={[
               {
-                label: "Photos on Phone",
+                label: translate("glasses:photosOnPhone"),
                 value: localPhotoCount.toString(),
               },
               {
-                label: "Videos on Phone",
+                label: translate("glasses:videosOnPhone"),
                 value: localVideoCount.toString(),
               },
               {
-                label: "Photos on Glasses",
-                value: glassesPhotoCount > 0 ? glassesPhotoCount.toString() : "—",
+                label: translate("glasses:photosOnGlasses", {
+                  glassesName: defaultWearable || translate("glasses:title"),
+                }),
+                value: glassesConnected && glassesGallery.known ? glassesGallery.photos.toString() : "—",
               },
               {
-                label: "Videos on Glasses",
-                value: glassesVideoCount > 0 ? glassesVideoCount.toString() : "—",
+                label: translate("glasses:videosOnGlasses", {
+                  glassesName: defaultWearable || translate("glasses:title"),
+                }),
+                value: glassesConnected && glassesGallery.known ? glassesGallery.videos.toString() : "—",
               },
               {
-                label: "Phone Storage Used",
+                label: translate("glasses:storageUsed"),
                 value: formatBytes(totalStorageSize),
               },
             ]}
@@ -177,11 +175,10 @@ export default function GallerySettingsScreen() {
         </View>
 
         <View style={themed($section)}>
-          <ActionButton
+          <RouteButton
             label={translate("glasses:deleteAllPhotos")}
-            //subtitle="Remove all photos from device storage (camera roll photos are not affected)"
             onPress={handleDeleteAll}
-            variant="destructive"
+            preset="destructive"
             disabled={isLoadingStats || localPhotoCount + localVideoCount === 0}
           />
         </View>
@@ -191,24 +188,18 @@ export default function GallerySettingsScreen() {
 }
 
 const $section: ThemedStyle<ViewStyle> = ({spacing}) => ({
-  marginBottom: spacing.lg,
+  marginBottom: spacing.s6,
 })
 
 const $sectionCompact: ThemedStyle<ViewStyle> = ({spacing}) => ({
-  marginBottom: spacing.sm,
-})
-
-const $sectionTitleOnly: ThemedStyle<ViewStyle> = ({spacing}) => ({
-  marginBottom: spacing.xs,
+  marginBottom: spacing.s3,
 })
 
 const $sectionTitle: ThemedStyle<TextStyle> = ({colors, spacing}) => ({
-  fontSize: 13,
-  fontWeight: "600",
-  color: colors.textDim,
-  textTransform: "uppercase",
-  letterSpacing: 0.5,
-  marginBottom: spacing.xs,
-  marginHorizontal: spacing.lg,
-  marginTop: spacing.sm,
+  fontSize: 14,
+  color: colors.text,
+  lineHeight: 20,
+  letterSpacing: 0,
+  marginBottom: spacing.s2,
+  marginTop: spacing.s3,
 })

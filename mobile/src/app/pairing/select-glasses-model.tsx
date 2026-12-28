@@ -1,189 +1,170 @@
-import {View, TouchableOpacity, Platform, ScrollView, Image, ViewStyle, ImageStyle, TextStyle} from "react-native"
-import {Text} from "@/components/ignite"
-import Icon from "react-native-vector-icons/FontAwesome"
-import {getGlassesImage} from "@/utils/getGlassesImage"
-import {useAppTheme} from "@/utils/useAppTheme"
+import {DeviceTypes, SETTINGS, useSetting} from "@mentra/engine"
+import {useRef} from "react"
+import {View, Pressable, Platform, ScrollView, Image} from "react-native"
+
+import {EvenRealitiesLogo} from "@/components/brands/EvenRealitiesLogo"
+import {MentraLogo} from "@/components/brands/MentraLogo"
+import {MentraLogoStandalone} from "@/components/brands/MentraLogoStandalone"
+import {NimoLogo} from "@/components/brands/NimoLogo"
+import {VuzixLogo} from "@/components/brands/VuzixLogo"
+import {XingyiLogo} from "@/components/brands/XingyiLogo"
+import {Text, Header} from "@/components/ignite"
 import {Screen} from "@/components/ignite/Screen"
-import {Header} from "@/components/ignite"
-import {ThemedStyle} from "@/theme"
-import {useNavigationHistory} from "@/contexts/NavigationHistoryContext"
-import Svg, {Defs, RadialGradient, Rect, Stop} from "react-native-svg"
-import {SETTINGS_KEYS, useSetting} from "@/stores/settings"
+import {Spacer} from "@/components/ui/Spacer"
+import {useAppTheme} from "@/contexts/ThemeContext"
+import {useNavigationStore} from "@/stores/navigation"
+import {AR99_MODEL_OPTIONS, type Ar99ProjectName, getGlassesImage} from "@/utils/getGlassesImage"
+import {preparePairingScan} from "@/utils/pairing/preparePairingScan"
+import GlassView from "@/components/ui/GlassView"
+import {deploymentStore} from "@/services/deployment"
+
+type GlassesOption = {
+  key: string
+  modelId: string
+  deviceModel: string
+  projectName?: Ar99ProjectName
+  manufacturerName?: string
+  displayName?: string
+  imageSource?: any
+}
 
 export default function SelectGlassesModelScreen() {
-  const [hasOnboarded, _setHasOnboarded] = useSetting(SETTINGS_KEYS.onboarding_completed)
-  const {theme, themed} = useAppTheme()
-  const {push, replace, goBack} = useNavigationHistory()
+  const {theme} = useAppTheme()
+  const {push, goBack} = useNavigationStore.getState()
+  const [superMode] = useSetting(SETTINGS.super_mode.key)
+  const pairingStartPending = useRef(false)
 
-  // Platform-specific glasses options
-  const glassesOptions =
-    Platform.OS === "ios"
-      ? [
-          {modelName: "Simulated Glasses", key: "Simulated Glasses"},
-          {modelName: "Even Realities G1", key: "evenrealities_g1"},
-          {modelName: "Mentra Live", key: "mentra_live"},
-          // {modelName: "Mentra Nex", key: "mentra_nex"},
-          {modelName: "Mentra Mach1", key: "mentra_mach1"},
-          {modelName: "Vuzix Z100", key: "vuzix-z100"},
-          //{modelName: "Brilliant Labs Frame", key: "frame"},
-        ]
-      : [
-          // Android:
-          {modelName: "Simulated Glasses", key: "Simulated Glasses"},
-          {modelName: "Even Realities G1", key: "evenrealities_g1"},
-          {modelName: "Mentra Live", key: "mentra_live"},
-          // {modelName: "Mentra Nex", key: "mentra_nex"},
-          {modelName: "Mentra Mach1", key: "mentra_mach1"},
-          {modelName: "Vuzix Z100", key: "vuzix-z100"},
-          // {modelName: "Brilliant Labs Frame", key: "frame"},
-        ]
+  const getManufacturerLogo = (option: GlassesOption) => {
+    if (option.manufacturerName) {
+      if (option.projectName?.trim().toUpperCase() === "AR99") {
+        return <XingyiLogo color={theme.colors.text} />
+      }
+      return <Text text={option.manufacturerName} className="text-foreground font-semibold text-lg" />
+    }
 
-  const triggerGlassesPairingGuide = async (glassesModelName: string) => {
-    // No need for Bluetooth permissions anymore as we're using direct communication
-    console.log("TRIGGERING SEARCH SCREEN FOR: " + glassesModelName)
-    push("/pairing/prep", {glassesModelName: glassesModelName})
+    switch (option.deviceModel) {
+      case DeviceTypes.G1:
+      case DeviceTypes.G2:
+        return <EvenRealitiesLogo color={theme.colors.text} />
+      case DeviceTypes.LIVE:
+      case DeviceTypes.NEX:
+      case DeviceTypes.MACH1:
+        return <MentraLogo color={theme.colors.text} />
+      case DeviceTypes.Z100:
+        return <VuzixLogo color={theme.colors.text} />
+      case DeviceTypes.NIMO:
+        return <NimoLogo />
+      default:
+        return null
+    }
   }
 
-  const radialGradient = (size: number, rotation: number) => {
-    const strokeWidth = theme.spacing.xxxs
-    const halfStroke = strokeWidth / 2
-    return (
-      <Svg width={size} height={size}>
-        <Defs>
-          <RadialGradient
-            id="grad"
-            cx="0.0762"
-            cy="0.9529"
-            rx="1.0228"
-            ry="0.9978"
-            gradientUnits="objectBoundingBox"
-            gradientTransform={`rotate(${rotation} 10 10)`}>
-            <Stop offset="0" stopColor={theme.colors.tint} />
-            <Stop offset="1" stopColor={theme.colors.accent} />
-          </RadialGradient>
-        </Defs>
-        <Rect
-          x={halfStroke}
-          y={halfStroke}
-          width={size - strokeWidth}
-          height={size - strokeWidth}
-          rx={theme.borderRadius.md - 2}
-          ry={theme.borderRadius.md - 2}
-          fill="url(#grad)"
-          stroke={theme.colors.border}
-          strokeWidth={strokeWidth}
-        />
-      </Svg>
-    )
+  const getDisplayName = (option: GlassesOption) => option.displayName ?? option.deviceModel
+  const getImageSource = (option: GlassesOption) => option.imageSource ?? getGlassesImage(option.deviceModel)
+
+  // Models offered only in Super Mode (dev mode); existing pairings keep working.
+  const SUPER_MODE_ONLY_MODELS = new Set<string>([
+    DeviceTypes.G1,
+    DeviceTypes.AR99,
+    DeviceTypes.Z100,
+    DeviceTypes.MACH1,
+    DeviceTypes.NEX,
+    DeviceTypes.NIMO,
+  ])
+
+  const ar99Options: GlassesOption[] = AR99_MODEL_OPTIONS.map((option) => ({
+    key: option.key,
+    modelId: `ar99:${option.projectName.toLowerCase()}`,
+    deviceModel: option.deviceModel,
+    projectName: option.projectName,
+    manufacturerName: option.manufacturerName,
+    displayName: option.displayName,
+    imageSource: option.imageSource,
+  }))
+
+  const sharedOptions: GlassesOption[] = [
+    {deviceModel: DeviceTypes.LIVE, key: "mentra_live", modelId: "mentra-live"},
+    ...ar99Options,
+    {deviceModel: DeviceTypes.G1, key: "evenrealities_g1", modelId: "even-realities-g1"},
+    {deviceModel: DeviceTypes.G2, key: "evenrealities_g2", modelId: "even-realities-g2"},
+    {deviceModel: DeviceTypes.MACH1, key: "mentra_mach1", modelId: "mentra-mach1"},
+    {deviceModel: DeviceTypes.Z100, key: "vuzix-z100", modelId: "vuzix-z100"},
+    {deviceModel: DeviceTypes.NEX, key: "mentra_nex", modelId: "mentra-display"},
+    {deviceModel: DeviceTypes.NIMO, key: "nimo", modelId: "nimo"},
+  ]
+
+  const deployment = deploymentStore.getActive()
+  const allowedModels = deployment.manifest.glasses.allowedModelsOverride
+  const glassesOptions = (Platform.OS === "ios" ? sharedOptions : sharedOptions).filter(
+    (option) => allowedModels === null || allowedModels.includes(option.modelId),
+  )
+
+  const triggerGlassesPairingGuide = async (option: GlassesOption) => {
+    if (option.deviceModel === DeviceTypes.LIVE) {
+      if (pairingStartPending.current) return
+      pairingStartPending.current = true
+      try {
+        const readyToScan = await preparePairingScan(option.deviceModel)
+        if (readyToScan) {
+          push("/pairing/scan", {deviceModel: option.deviceModel})
+        }
+      } finally {
+        pairingStartPending.current = false
+      }
+      return
+    }
+
+    push("/pairing/prep", {
+      deviceModel: option.deviceModel,
+      ar99ProjectName: option.projectName,
+    })
   }
 
   return (
-    <Screen preset="fixed" style={{paddingHorizontal: theme.spacing.md}} safeAreaEdges={["bottom"]}>
+    <Screen preset="fixed">
       <Header
         titleTx="pairing:selectModel"
-        leftIcon="caretLeft"
+        leftIcon="chevron-left"
         onLeftPress={() => {
-          if (!hasOnboarded) {
-            goBack()
-          } else {
-            replace("/(tabs)/home")
-          }
+          goBack()
         }}
+        RightActionComponent={<MentraLogoStandalone />}
       />
-      <ScrollView style={{marginRight: -theme.spacing.md, paddingRight: theme.spacing.md}}>
-        {/** RENDER EACH GLASSES OPTION */}
-        {glassesOptions
-          .filter(glasses => {
-            // Hide simulated glasses during onboarding (users get there via "I don't have glasses yet")
-            if (!hasOnboarded && glasses.modelName === "Simulated Glasses") {
-              return false
-            }
-            return true
-          })
-          .map(glasses => (
-            <TouchableOpacity
-              key={glasses.key}
-              style={themed($settingItem)}
-              onPress={() => {
-                triggerGlassesPairingGuide(glasses.modelName)
-              }}>
-              <View
-                style={{
-                  position: "relative",
-                  marginLeft: -theme.spacing.xxxs,
-                  marginTop: -theme.spacing.xxxs,
-                  marginBottom: -theme.spacing.xxxs,
-                }}>
-                {radialGradient(100 + theme.spacing.xxxs * 2, Math.round(Math.random() * 360))}
-                <Image source={getGlassesImage(glasses.modelName)} style={themed($glassesImage)} />
-              </View>
-              <View style={themed($settingTextContainer)}>
-                <Text
-                  style={[
-                    themed($label),
-                    {
-                      color: theme.colors.text,
-                      fontWeight: "600",
-                    },
-                  ]}>
-                  {glasses.modelName}
-                </Text>
-              </View>
-              <Icon name="angle-right" size={24} color={theme.colors.text} />
-            </TouchableOpacity>
-          ))}
+      <Spacer className="h-4" />
+      <ScrollView className="-mx-6 px-6 pt-6">
+        <View className="flex-col gap-4 pb-8">
+          {glassesOptions
+            .filter((glasses) => !SUPER_MODE_ONLY_MODELS.has(glasses.deviceModel) || superMode)
+            .map((glasses) => (
+              <Pressable
+                key={glasses.key}
+                testID={`pairing-model-${glasses.key}`}
+                accessibilityRole="button"
+                accessibilityLabel={getDisplayName(glasses)}
+                onAccessibilityTap={() => triggerGlassesPairingGuide(glasses)}
+                style={({pressed}) => ({opacity: pressed ? 0.2 : 1})}
+                onPress={() => triggerGlassesPairingGuide(glasses)}>
+                <GlassView className="bg-primary-foreground flex-col items-center justify-center p-6 rounded-2xl overflow-hidden">
+                  <View className="flex-row gap-4">
+                    <View className="flex-col flex-1 justify-center">
+                      {getManufacturerLogo(glasses) ? (
+                        <View className="justify-center min-h-6">{getManufacturerLogo(glasses)}</View>
+                      ) : null}
+                      <Text
+                        className="text-2xl text-foreground font-medium"
+                        numberOfLines={1}
+                        adjustsFontSizeToFit
+                        text={getDisplayName(glasses)}
+                      />
+                    </View>
+                    <Image source={getImageSource(glasses)} className="w-[90px] max-h-[80px] object-contain" />
+                  </View>
+                </GlassView>
+              </Pressable>
+            ))}
+          <Spacer height={theme.spacing.s4} />
+        </View>
       </ScrollView>
     </Screen>
   )
 }
-
-const $settingItem: ThemedStyle<ViewStyle> = ({colors, spacing, borderRadius}) => ({
-  flexDirection: "row",
-  alignItems: "center",
-  justifyContent: "space-between",
-  paddingRight: spacing.lg,
-
-  // Larger margin to separate each card
-  marginVertical: 8,
-
-  // Rounded corners
-  borderRadius: borderRadius.md,
-
-  borderWidth: spacing.xxxs,
-  borderColor: colors.border,
-
-  // More subtle shadow for iOS
-  shadowColor: "#000",
-  shadowOpacity: 0.08,
-  shadowRadius: 3,
-  shadowOffset: {width: 0, height: 1},
-
-  // More subtle elevation for Android
-  elevation: 2,
-
-  backgroundColor: colors.backgroundAlt,
-})
-
-const $glassesImage: ThemedStyle<ImageStyle> = ({spacing}) => ({
-  width: 80,
-  height: 80,
-  resizeMode: "contain",
-  marginRight: 10,
-  position: "absolute",
-  padding: spacing.sm,
-  top: 10,
-  left: 10,
-})
-
-const $label: ThemedStyle<TextStyle> = ({colors, spacing}) => ({
-  fontSize: spacing.lg,
-  fontWeight: "600",
-  flexWrap: "wrap",
-  color: colors.text,
-})
-
-const $settingTextContainer: ThemedStyle<ViewStyle> = () => ({
-  flex: 1,
-  paddingLeft: 20,
-  paddingRight: 10,
-})

@@ -1,12 +1,13 @@
 import {} from "react"
-import {TouchableOpacity, TouchableOpacityProps, TextStyle, ViewStyle, StyleProp} from "react-native"
-import {useAppTheme} from "@/utils/useAppTheme"
-import {ThemedStyle} from "@/theme"
 import {TOptions} from "i18next"
-import {TxKeyPath} from "@/i18n"
-import {Text} from "@/components/ignite/Text"
+import {TouchableOpacity, TouchableOpacityProps, TextStyle, ViewStyle, StyleProp} from "react-native"
 
-export type PillButtonVariant = "primary" | "secondary" | "icon"
+import {Text} from "@/components/ignite/Text"
+import {useAppTheme} from "@/contexts/ThemeContext"
+import {TxKeyPath} from "@/i18n"
+import {ThemedStyle} from "@/theme"
+
+type PillButtonVariant = "primary" | "secondary" | "icon"
 
 interface PillButtonProps extends Omit<TouchableOpacityProps, "style"> {
   /**
@@ -50,7 +51,7 @@ interface PillButtonProps extends Omit<TouchableOpacityProps, "style"> {
 
 /**
  * A reusable pill-shaped button component with primary and secondary variants.
- * Matches the design system used in AlertUtils/BasicDialog and Developer Settings.
+ * Matches the design system used in Developer Settings.
  */
 export function PillButton({
   text,
@@ -102,17 +103,22 @@ const $button: ThemedStyle<ViewStyle> = () => ({
 })
 
 const $primaryButton: ThemedStyle<ViewStyle> = ({colors}) => ({
-  backgroundColor: colors.primary,
+  backgroundColor: colors.secondary_foreground,
 })
 
 const $secondaryButton: ThemedStyle<ViewStyle> = ({colors}) => ({
-  backgroundColor: colors.palette.transparent,
+  backgroundColor: colors.primary_foreground,
   borderWidth: 1,
-  borderColor: colors.tint,
+  borderColor: colors.border,
 })
 
 const $iconButton: ThemedStyle<ViewStyle> = ({colors}) => ({
-  backgroundColor: colors.buttonIconBackground,
+  backgroundColor: colors.primary_foreground,
+  // shadow:
+  shadowColor: colors.secondary_foreground,
+  shadowOffset: {width: 0, height: 1},
+  shadowOpacity: 0.2,
+  shadowRadius: 2,
 })
 
 const $text: ThemedStyle<TextStyle> = () => ({

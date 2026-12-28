@@ -1,57 +1,54 @@
-import {TouchableOpacity, View, Text, ViewStyle, TextStyle} from "react-native"
+import {TouchableOpacity, View, ViewStyle} from "react-native"
 
-import {useAppTheme} from "@/utils/useAppTheme"
-import ChevronRight from "assets/icons/component/ChevronRight"
-import {useNavigationHistory} from "@/contexts/NavigationHistoryContext"
-import {ThemedStyle} from "@/theme"
+import {Icon, Text} from "@/components/ignite"
+import AppIcon from "@/components/home/AppIcon"
+import {Badge} from "@/components/ui"
+import {useAppTheme} from "@/contexts/ThemeContext"
+import {useNavigationStore} from "@/stores/navigation"
 import {translate} from "@/i18n"
-import {useActiveBackgroundAppsCount} from "@/contexts/AppletStatusProvider"
+import {useBackgroundApps} from "@mentra/engine"
 
-export const BackgroundAppsLink: React.FC = () => {
-  const {themed, theme} = useAppTheme()
-  const {push} = useNavigationHistory()
-  const activeCount = useActiveBackgroundAppsCount()
+export const BackgroundAppsLink = ({style}: {style?: ViewStyle}) => {
+  const {theme} = useAppTheme()
+  const {push} = useNavigationStore.getState()
+  const {active} = useBackgroundApps()
+  const activeCount = active.length
 
   const handlePress = () => {
     push("/home/background-apps")
   }
 
   return (
-    <TouchableOpacity style={themed($container)} onPress={handlePress} activeOpacity={0.7}>
-      <View style={themed($content)}>
-        <Text style={themed($label)}>
-          {translate("home:backgroundApps")}{" "}
-          <Text style={themed($count)}>
-            ({activeCount} {translate("home:backgroundAppsActive")})
-          </Text>
-        </Text>
-        <ChevronRight color={theme.colors.text} />
+    <TouchableOpacity
+      onPress={handlePress}
+      style={style}
+      className="bg-primary-foreground py-3 px-2 rounded-2xl flex-row justify-between items-center min-h-[72px]">
+      <View className="flex-row items-center gap-3 flex-1 px-2">
+        {/* Stacked app icons */}
+        <View className="flex-row items-center">
+          {active.slice(0, 3).map((app, index) => (
+            <View
+              key={app.packageName}
+              style={{
+                zIndex: 3 - index,
+                marginLeft: index > 0 ? -theme.spacing.s8 : 0,
+              }}>
+              <AppIcon app={app} className="w-12 h-12" />
+            </View>
+          ))}
+        </View>
+
+        {/* Text and badge */}
+        <View className="flex-col gap-1 flex-1">
+          <Text className="font-semibold text-secondary-foreground text-sm">{translate("home:backgroundApps")}</Text>
+          {activeCount > 0 && <Badge text={translate("home:backgroundAppsActiveCount", {count: activeCount})} />}
+        </View>
+      </View>
+
+      {/* Arrow */}
+      <View className="bg-background p-3 w-12 h-12 rounded-full items-center justify-center">
+        <Icon name="arrow-right" size={24} color={theme.colors.foreground} />
       </View>
     </TouchableOpacity>
   )
 }
-
-const $container: ThemedStyle<ViewStyle> = ({spacing}) => ({
-  borderRadius: spacing.sm,
-  marginVertical: spacing.xs,
-})
-
-const $content: ThemedStyle<ViewStyle> = ({spacing}) => ({
-  flexDirection: "row",
-  alignItems: "center",
-  justifyContent: "space-between",
-  paddingHorizontal: spacing.xs,
-  paddingVertical: spacing.md,
-})
-
-const $label: ThemedStyle<TextStyle> = ({colors}) => ({
-  fontSize: 15,
-  color: colors.text,
-  fontWeight: "500",
-})
-
-const $count: ThemedStyle<TextStyle> = ({colors}) => ({
-  fontSize: 14,
-  color: colors.textDim,
-  fontWeight: "400",
-})

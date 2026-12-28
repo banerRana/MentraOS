@@ -1,15 +1,15 @@
 import {ReactElement} from "react"
-import {StyleProp, TextStyle, TouchableOpacity, TouchableOpacityProps, View, ViewStyle} from "react-native"
-import {isRTL, translate} from "@/i18n"
-import {$styles} from "@/theme"
-import {ExtendedEdge, useSafeAreaInsetsStyle} from "@/utils/useSafeAreaInsetsStyle"
-import {IconTypes, PressableIcon} from "./Icon"
-import {Text, TextProps} from "./Text"
-import {useAppTheme} from "@/utils/useAppTheme"
-import type {ThemedStyle} from "@/theme"
-import {LinearGradient} from "expo-linear-gradient"
+import {Pressable, StyleProp, TextStyle, TouchableOpacity, View, ViewStyle} from "react-native"
 
-export interface HeaderProps {
+import {useAppTheme} from "@/contexts/ThemeContext"
+import {isRTL, translate} from "@/i18n"
+import type {ThemedStyle} from "@/theme"
+import {ExtendedEdge, useSafeAreaInsetsStyle} from "@/utils/useSafeAreaInsetsStyle"
+
+import {Icon, IconTypes} from "./Icon"
+import {Text, TextProps} from "./Text"
+
+interface HeaderProps {
   /**
    * The layout of the title relative to the action components.
    * - `center` will force the title to always be centered relative to the header. If the title or the action buttons are too long, the title will be cut off.
@@ -29,10 +29,6 @@ export interface HeaderProps {
    */
   style?: StyleProp<ViewStyle>
   /**
-   * Optional outer header container style override.
-   */
-  containerStyle?: StyleProp<ViewStyle>
-  /**
    * Background color
    */
   backgroundColor?: string
@@ -40,6 +36,16 @@ export interface HeaderProps {
    * Title text to display if not using `tx` or nested components.
    */
   title?: TextProps["text"]
+
+  /**
+   * Subtitle text to display if not using `tx` or nested components.
+   */
+  subtitle?: TextProps["text"]
+
+  /**
+   * Subtitle text which is looked up via i18n.
+   */
+  subtitleTx?: TextProps["tx"]
   /**
    * Title text which is looked up via i18n.
    */
@@ -59,6 +65,10 @@ export interface HeaderProps {
    */
   leftIconColor?: string
   /**
+   * Screen-reader label for an icon-only left action.
+   */
+  leftIconAccessibilityLabel?: string
+  /**
    * Left action text to display if not using `leftTx`.
    * Can be used with `onLeftPress`. Overrides `leftIcon`.
    */
@@ -73,6 +83,7 @@ export interface HeaderProps {
    * Overrides `leftIcon`, `leftTx` and `leftText`.
    */
   LeftActionComponent?: ReactElement
+  MiddleActionComponent?: ReactElement
   /**
    * Optional options to pass to i18n. Useful for interpolation
    * as well as explicitly setting locale or translation fallbacks.
@@ -81,7 +92,7 @@ export interface HeaderProps {
   /**
    * What happens when you press the left icon or text action.
    */
-  onLeftPress?: TouchableOpacityProps["onPress"]
+  onLeftPress?: () => void
   /**
    * Icon that should appear on the right.
    * Can be used with `onRightPress`.
@@ -114,7 +125,7 @@ export interface HeaderProps {
   /**
    * What happens when you press the right icon or text action.
    */
-  onRightPress?: TouchableOpacityProps["onPress"]
+  onRightPress?: () => void
   /**
    * Override the default edges for the safe area.
    */
@@ -125,10 +136,14 @@ interface HeaderActionProps {
   backgroundColor?: string
   icon?: IconTypes
   iconColor?: string
+  subtitle?: TextProps["text"]
+  subtitleTx?: TextProps["tx"]
   text?: TextProps["text"]
   tx?: TextProps["tx"]
   txOptions?: TextProps["txOptions"]
-  onPress?: TouchableOpacityProps["onPress"]
+  onPress?: () => void
+  accessibilityLabel?: string
+  testID?: string
   ActionComponent?: ReactElement
 }
 
@@ -140,15 +155,14 @@ interface HeaderActionProps {
  * @returns {JSX.Element} The rendered `Header` component.
  */
 export function Header(props: HeaderProps) {
-  const {
-    theme: {colors},
-    themed,
-  } = useAppTheme()
+  const {themed} = useAppTheme()
   const {
     backgroundColor = "transparent",
     LeftActionComponent,
+    MiddleActionComponent,
     leftIcon,
     leftIconColor,
+    leftIconAccessibilityLabel,
     leftText,
     leftTx,
     leftTxOptions,
@@ -162,70 +176,76 @@ export function Header(props: HeaderProps) {
     rightTxOptions,
     safeAreaEdges = ["top"],
     title,
-    titleMode = "center",
+    titleMode = "flex",
     titleTx,
     titleTxOptions,
+    subtitle,
+    subtitleTx,
     titleContainerStyle: $titleContainerStyleOverride,
     style: $styleOverride,
     titleStyle: $titleStyleOverride,
-    containerStyle: $containerStyleOverride,
   } = props
 
   const $containerInsets = useSafeAreaInsetsStyle(safeAreaEdges, "margin")
 
   const titleContent = titleTx ? translate(titleTx, titleTxOptions) : title
+  const subtitleContent = subtitleTx ? translate(subtitleTx) : subtitle
 
-  const {theme} = useAppTheme()
+  // const {theme} = useAppTheme()
 
   return (
-    <View style={[$container, $containerInsets, {backgroundColor}, $containerStyleOverride]}>
-      <View style={[$styles.row, $wrapper, $styleOverride]}>
-        {/* <LinearGradient
-      colors={theme.isDark ? ["#090A14", "#080D33"] : ["#FFA500", "#FFF5E6"]}
-      style={{
-        position: "absolute",
-        left: 0,
-        right: 0,
-        top: 0,
-        bottom: 0,
-      }}
-      start={{x: 0, y: 0}}
-      end={{x: 0, y: 1}}> */}
-        <HeaderAction
-          tx={leftTx}
-          text={leftText}
-          icon={leftIcon}
-          iconColor={leftIconColor}
-          onPress={onLeftPress}
-          txOptions={leftTxOptions}
-          backgroundColor={backgroundColor}
-          ActionComponent={LeftActionComponent}
-        />
+    <View style={[themed($wrapper), $containerInsets, {backgroundColor}, $styleOverride]}>
+      <HeaderAction
+        tx={leftTx}
+        text={leftText}
+        icon={leftIcon}
+        iconColor={leftIconColor}
+        accessibilityLabel={
+          leftIconAccessibilityLabel ?? (leftIcon === "chevron-left" ? translate("common:back") : undefined)
+        }
+        testID={leftIcon === "chevron-left" ? "navigation.back" : undefined}
+        onPress={onLeftPress}
+        txOptions={leftTxOptions}
+        backgroundColor={backgroundColor}
+        ActionComponent={LeftActionComponent}
+      />
 
-        {!!titleContent && (
-          <View
-            style={[
-              titleMode === "center" && themed($titleWrapperCenter),
-              titleMode === "flex" && $titleWrapperFlex,
-              $titleContainerStyleOverride,
-            ]}
-            pointerEvents="none">
-            <Text weight="medium" size="md" text={titleContent} style={[$title, $titleStyleOverride]} />
-          </View>
-        )}
-
+      {!!MiddleActionComponent && (
         <HeaderAction
-          tx={rightTx}
-          text={rightText}
-          icon={rightIcon}
-          iconColor={rightIconColor}
-          onPress={onRightPress}
-          txOptions={rightTxOptions}
+          // tx={leftTx}
+          // text={leftText}
+          // icon={leftIcon}
+          // iconColor={leftIconColor}
+          // onPress={onLeftPress}
+          // txOptions={leftTxOptions}
           backgroundColor={backgroundColor}
-          ActionComponent={RightActionComponent}
+          ActionComponent={MiddleActionComponent}
         />
-        {/* </LinearGradient> */}
-      </View>
+      )}
+
+      {!!titleContent && (
+        <View
+          style={[
+            titleMode === "center" && themed($titleWrapperCenter),
+            titleMode === "flex" && themed($titleWrapperFlex),
+            $titleContainerStyleOverride,
+          ]}
+          pointerEvents="none">
+          <Text weight="normal" size="lg" text={titleContent} style={[$title, $titleStyleOverride]} />
+          {!!subtitleContent && <Text weight="normal" size="xs" text={subtitleContent} />}
+        </View>
+      )}
+
+      <HeaderAction
+        tx={rightTx}
+        text={rightText}
+        icon={rightIcon}
+        iconColor={rightIconColor}
+        onPress={onRightPress}
+        txOptions={rightTxOptions}
+        backgroundColor={backgroundColor}
+        ActionComponent={RightActionComponent}
+      />
     </View>
   )
 }
@@ -235,8 +255,9 @@ export function Header(props: HeaderProps) {
  * @returns {JSX.Element} The rendered `HeaderAction` component.
  */
 function HeaderAction(props: HeaderActionProps) {
-  const {backgroundColor, icon, text, tx, txOptions, onPress, ActionComponent, iconColor} = props
-  const {themed} = useAppTheme()
+  const {backgroundColor, icon, text, tx, txOptions, onPress, accessibilityLabel, testID, ActionComponent, iconColor} =
+    props
+  const {theme, themed} = useAppTheme()
 
   const content = tx ? translate(tx, txOptions) : text
 
@@ -245,6 +266,9 @@ function HeaderAction(props: HeaderActionProps) {
   if (content) {
     return (
       <TouchableOpacity
+        accessibilityRole="button"
+        accessibilityLabel={accessibilityLabel ?? content}
+        testID={testID}
         style={themed([$actionTextContainer, {backgroundColor}])}
         onPress={onPress}
         disabled={!onPress}
@@ -256,41 +280,48 @@ function HeaderAction(props: HeaderActionProps) {
 
   if (icon) {
     return (
-      <PressableIcon
-        size={24}
-        icon={icon}
-        color={iconColor}
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={accessibilityLabel}
+        disabled={!onPress}
+        testID={testID}
+        onAccessibilityTap={onPress}
         onPress={onPress}
-        containerStyle={themed([$actionIconContainer, {backgroundColor}])}
-        style={isRTL ? {transform: [{rotate: "180deg"}]} : {}}
-      />
+        style={({pressed}) => [
+          themed($actionIconContainer),
+          {backgroundColor: theme.colors.primary_foreground, borderRadius: theme.spacing.s10, width: 40, height: 40},
+          {opacity: pressed ? 0.2 : 1},
+        ]}>
+        <Icon
+          size={24}
+          name={icon}
+          color={iconColor ?? theme.colors.secondary_foreground}
+          style={isRTL ? {transform: [{rotate: "180deg"}]} : {}}
+        />
+      </Pressable>
     )
   }
 
+  // return null
   return <View style={[$actionFillerContainer, {backgroundColor}]} />
 }
 
-const $wrapper: ViewStyle = {
-  height: 56,
+const $wrapper: ThemedStyle<ViewStyle> = () => ({
+  flexDirection: "row",
   alignItems: "center",
   justifyContent: "space-between",
-}
-
-const $container: ViewStyle = {
-  width: "100%",
-}
+  minHeight: 48,
+})
 
 const $title: TextStyle = {
-  textAlign: "center",
-  fontSize: 15,
+  textAlign: "left",
+  fontSize: 20,
 }
 
-const $actionTextContainer: ThemedStyle<ViewStyle> = ({spacing}) => ({
+const $actionTextContainer: ThemedStyle<ViewStyle> = () => ({
   flexGrow: 0,
   alignItems: "center",
   justifyContent: "center",
-  height: "100%",
-  paddingHorizontal: spacing.md,
   zIndex: 2,
 })
 
@@ -303,7 +334,7 @@ const $actionIconContainer: ThemedStyle<ViewStyle> = ({spacing}) => ({
   alignItems: "center",
   justifyContent: "center",
   height: "100%",
-  paddingHorizontal: spacing.md,
+  paddingHorizontal: spacing.s4,
   zIndex: 2,
 })
 
@@ -317,11 +348,12 @@ const $titleWrapperCenter: ThemedStyle<ViewStyle> = ({spacing}) => ({
   height: "100%",
   width: "100%",
   position: "absolute",
-  paddingHorizontal: spacing.xxl,
+  paddingHorizontal: spacing.s12,
   zIndex: 1,
 })
 
-const $titleWrapperFlex: ViewStyle = {
+const $titleWrapperFlex: ThemedStyle<ViewStyle> = ({spacing}) => ({
   justifyContent: "center",
   flexGrow: 1,
-}
+  paddingLeft: spacing.s3,
+})

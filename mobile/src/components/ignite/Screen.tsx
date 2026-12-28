@@ -12,12 +12,12 @@ import {
   View,
   ViewStyle,
 } from "react-native"
+import {KeyboardAwareScrollView} from "react-native-keyboard-controller"
+
+import {useAppTheme} from "@/contexts/ThemeContext"
 import {$styles} from "@/theme"
 import {ExtendedEdge, useSafeAreaInsetsStyle} from "@/utils/useSafeAreaInsetsStyle"
-import {KeyboardAwareScrollView} from "react-native-keyboard-controller"
-import {useAppTheme} from "@/utils/useAppTheme"
-import {LinearGradient} from "expo-linear-gradient"
-import BackgroundGradient from "../misc/BackgroundGradient"
+import {useSaferAreaInsets} from "@/contexts/SaferAreaContext"
 
 export const DEFAULT_BOTTOM_OFFSET = 50
 
@@ -44,6 +44,11 @@ interface BaseScreenProps {
    * Override the default edges for the safe area.
    */
   safeAreaEdges?: ExtendedEdge[]
+  /**
+   * Skip the automatic Android 3-button nav bar bottom inset.
+   * Use when a parent (e.g. tab bar) already handles bottom spacing.
+   */
+  extraAndroidInsets?: boolean
   /**
    * Background color
    */
@@ -180,7 +185,7 @@ function useAutoPreset(props: AutoScreenProps): {
  * @returns {JSX.Element} - The rendered `ScreenWithoutScrolling` component.
  */
 function ScreenWithoutScrolling(props: ScreenProps) {
-  const {style, contentContainerStyle, children, preset} = props
+  const {style, contentContainerStyle, children} = props
   return (
     <View style={[$outerStyle, style]}>
       <View style={[$innerStyle, /*preset === "fixed" && $justifyFlexEnd,*/ contentContainerStyle]}>{children}</View>
@@ -211,11 +216,12 @@ function ScreenWithScrolling(props: ScreenProps) {
   useScrollToTop(ref)
 
   return (
+    // @ts-ignore
     <KeyboardAwareScrollView
       bottomOffset={keyboardBottomOffset}
       {...{keyboardShouldPersistTaps, scrollEnabled, ref}}
       {...ScrollViewProps}
-      onLayout={e => {
+      onLayout={(e) => {
         onLayout(e)
         ScrollViewProps?.onLayout?.(e)
       }}
@@ -238,7 +244,7 @@ function ScreenWithScrolling(props: ScreenProps) {
  * @param {ScreenProps} props - The props for the `Screen` component.
  * @returns {JSX.Element} The rendered `Screen` component.
  */
-export function Screen(props: ScreenProps) {
+export function Screen(props: ScreenProps & {ref?: any; className?: string}) {
   const {
     theme: {colors},
     themeContext,
@@ -248,45 +254,50 @@ export function Screen(props: ScreenProps) {
     KeyboardAvoidingViewProps,
     keyboardOffset = 0,
     safeAreaEdges,
+    extraAndroidInsets,
     StatusBarProps,
     statusBarStyle,
+    ref,
+    className,
   } = props
-
-  const $containerInsets = useSafeAreaInsetsStyle(safeAreaEdges)
   const {theme} = useAppTheme()
 
+  let $containerInsets = useSafeAreaInsetsStyle(safeAreaEdges, "padding")
+
+  // on some screens, we need some extra bottom padding on android so buttons look nice:
+  const insets = useSaferAreaInsets()
+  if (Platform.OS === "android" && extraAndroidInsets) {
+    // this additional s6 padding is intentional and is what the extraAndroidInsets prop is for
+    $containerInsets = {...$containerInsets, paddingBottom: insets.bottom + theme.spacing.s6}
+  }
+
   return (
-    <View style={[$containerStyle, {backgroundColor: backgroundColor || colors.background} /*, $containerInsets*/]}>
-      <BackgroundGradient colors={props.gradientColors}>
-        <View style={[$containerInsets, {flex: 1}]}>
-          <StatusBar style={statusBarStyle || (themeContext === "dark" ? "light" : "dark")} {...StatusBarProps} />
-          <KeyboardAvoidingView
-            behavior={isIos ? "padding" : "height"}
-            keyboardVerticalOffset={keyboardOffset}
-            {...KeyboardAvoidingViewProps}
-            style={[$styles.flex1, KeyboardAvoidingViewProps?.style]}>
-            {isNonScrolling(props.preset) ? <ScreenWithoutScrolling {...props} /> : <ScreenWithScrolling {...props} />}
-          </KeyboardAvoidingView>
-        </View>
-      </BackgroundGradient>
+    // separate view for screenshots:
+    <View className="flex-1" style={[{...$containerInsets}, {backgroundColor: backgroundColor || colors.background}]}>
+      <View
+        ref={ref}
+        className={`flex-1 px-6 ${className ?? ""}`}
+        style={{backgroundColor: backgroundColor || colors.background}}
+        collapsable={false}
+        collapsableChildren={false}>
+        <StatusBar style={statusBarStyle || (themeContext === "dark" ? "light" : "dark")} {...StatusBarProps} />
+        <KeyboardAvoidingView
+          behavior={isIos ? "padding" : "height"}
+          keyboardVerticalOffset={keyboardOffset}
+          {...KeyboardAvoidingViewProps}
+          style={[$styles.flex1, KeyboardAvoidingViewProps?.style]}>
+          {isNonScrolling(props.preset) ? <ScreenWithoutScrolling {...props} /> : <ScreenWithScrolling {...props} />}
+        </KeyboardAvoidingView>
+        {/* {debugCoreStatusBarEnabled && <CoreStatusBar />} */}
+      </View>
     </View>
   )
-}
-
-const $containerStyle: ViewStyle = {
-  flex: 1,
-  height: "100%",
-  width: "100%",
 }
 
 const $outerStyle: ViewStyle = {
   flex: 1,
   height: "100%",
   width: "100%",
-}
-
-const $justifyFlexEnd: ViewStyle = {
-  justifyContent: "flex-end",
 }
 
 const $innerStyle: ViewStyle = {

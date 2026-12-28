@@ -6,11 +6,22 @@ import pluginReactNative from "eslint-plugin-react-native"
 import pluginReactotron from "eslint-plugin-reactotron"
 import pluginPrettier from "eslint-plugin-prettier"
 import prettierConfig from "eslint-config-prettier"
+import expoConfig from "eslint-config-expo/flat.js"
+import {defineConfig} from "eslint/config"
 
-export default [
-  // Base config for all JS/TS files
+export default defineConfig([
+  // Recommended configs
+  expoConfig,
+  js.configs.recommended,
+  ...tseslint.configs.recommended,
+  pluginReact.configs.flat.recommended,
+  pluginReact.configs.flat["jsx-runtime"],
+  prettierConfig,
+
+  // custom config:
   {
     files: ["**/*.{js,mjs,cjs,ts,jsx,tsx}"],
+    ignores: ["eslint.config.mjs", "metro.config.js"],
     plugins: {
       "@typescript-eslint": tseslint.plugin,
       "react": pluginReact,
@@ -24,23 +35,22 @@ export default [
         ...globals.browser,
         __DEV__: "readonly", // React Native global
       },
-    },
-    settings: {
-      react: {
-        version: "detect", // Automatically detect the React version
+      parser: tseslint.parser,
+      parserOptions: {
+        projectService: true,
+        tsconfigRootDir: import.meta.dirname,
       },
     },
-  },
-
-  // Recommended configs
-  js.configs.recommended,
-  ...tseslint.configs.recommended,
-  pluginReact.configs.flat.recommended,
-  pluginReact.configs.flat["jsx-runtime"],
-  prettierConfig,
-
-  // All rule overrides in one place
-  {
+    settings: {
+      "react": {
+        version: "detect", // Automatically detect the React version
+      },
+      "import/resolver": {
+        typescript: {
+          project: ["./mobile/tsconfig.json", "./mobile/e2e-tests/ui/tsconfig.json"],
+        },
+      },
+    },
     rules: {
       // Prettier
       "prettier/prettier": "error",
@@ -101,8 +111,16 @@ export default [
               message: "Do not import Text from 'react-native'. Use the Ignite component with the tx prop instead.",
             },
           ],
+          patterns: [
+            {
+              group: ["../*"],
+              message: "Use @/ path aliases instead of relative imports",
+            },
+          ],
         },
       ],
+      // Disabled: import/order causes mass file changes across PRs
+      // "import/order": "off",
     },
   },
 
@@ -112,6 +130,9 @@ export default [
     languageOptions: {
       globals: {
         ...globals.jest,
+      },
+      parserOptions: {
+        projectService: false,
       },
     },
   },
@@ -131,6 +152,35 @@ export default [
     },
   },
 
+  // Web-only dashboard app that lives under mobile/, but should not inherit RN-only lint rules
+  {
+    files: ["mobile/e2e-tests/ui/**/*.{js,ts,jsx,tsx}"],
+    rules: {
+      "no-restricted-imports": "off",
+      "react-native/no-unused-styles": "off",
+      "react-native/split-platform-components": "off",
+      "react-native/no-inline-styles": "off",
+      "react-native/no-color-literals": "off",
+      "react-native/no-raw-text": "off",
+    },
+  },
+
+  // Publishable npm packages under mobile/modules/ — these have their own
+  // package.json and ship to npm as @mentra/engine, @mentra/miniapp, etc.
+  // The @/ alias is mobile-app-only, so internal relative imports are correct.
+  // bun:test is a Bun built-in that the import resolver doesn't know about.
+  {
+    files: [
+      "mobile/modules/engine/**/*.{js,ts,jsx,tsx}",
+      "mobile/modules/miniapp/**/*.{js,ts,jsx,tsx}",
+      "mobile/modules/frame-preview/tools/**/*.ts",
+    ],
+    rules: {
+      "no-restricted-imports": "off",
+      "import/no-unresolved": ["error", {ignore: ["^bun:"]}],
+    },
+  },
+
   // Ignore patterns
   {
     ignores: [
@@ -140,11 +190,17 @@ export default [
       "**/build/**",
       "**/coverage/**",
       "**/.vscode/**",
+      "**/.eslintrc.js",
+      "**/app.plugin.js",
+      "**/babel.config.js",
+      "**/metro.config.js",
+      "**/*.log",
 
       // Mobile-specific ignores
       "mobile/ios/**",
       "mobile/android/**",
       "mobile/.expo/**",
+      "mobile/.bundle/**",
       "mobile/ignite/ignite.json",
       "mobile/package.json",
 
@@ -155,4 +211,4 @@ export default [
       "mobile/**/*.aab",
     ],
   },
-]
+])

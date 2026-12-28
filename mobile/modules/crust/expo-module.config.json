@@ -1,0 +1,10 @@
+{
+  "platforms": ["apple", "android", "web"],
+  "apple": {
+    "modules": ["CrustModule"],
+    "appDelegateSubscribers": ["MacQuitAppDelegateSubscriber"]
+  },
+  "android": {
+    "modules": ["com.mentra.crust.CrustModule"]
+  }
+}

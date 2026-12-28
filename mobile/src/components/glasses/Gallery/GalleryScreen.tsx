@@ -1,64 +1,72 @@
 /**
  * Main gallery screen component
+ * Refactored to use gallerySyncService for background sync capability
  */
 
-import {useCallback, useState, useEffect, useMemo, useRef} from "react"
-import {View, BackHandler, TouchableOpacity, ActivityIndicator, Dimensions, FlatList, ViewToken} from "react-native"
-import {useFocusEffect} from "expo-router"
-import {useAppTheme} from "@/utils/useAppTheme"
-import {spacing, ThemedStyle} from "@/theme"
-import {ViewStyle, TextStyle, ImageStyle} from "react-native"
-import {useCoreStatus} from "@/contexts/CoreStatusProvider"
-import {useNavigationHistory} from "@/contexts/NavigationHistoryContext"
-import {PhotoInfo} from "../../../types/asg"
-import {asgCameraApi} from "../../../services/asg/asgCameraApi"
-import {localStorageService} from "../../../services/asg/localStorageService"
-import {PhotoImage} from "./PhotoImage"
-import {MediaViewer} from "./MediaViewer"
-import {ProgressRing} from "./ProgressRing"
-import {createShimmerPlaceholder} from "react-native-shimmer-placeholder"
+import {getModelCapabilities} from "@mentra/engine"
+import {MaterialCommunityIcons} from "@expo/vector-icons"
+import {FlashList} from "@shopify/flash-list"
 import LinearGradient from "expo-linear-gradient"
+import {useFocusEffect} from "expo-router"
+import {useCallback, useEffect, useMemo, useRef, useState} from "react"
+import {
+  ActivityIndicator,
+  Animated,
+  BackHandler,
+  FlatList,
+  ImageStyle,
+  Platform,
+  Pressable,
+  TextStyle,
+  TouchableOpacity,
+  View,
+  ViewStyle,
+  useWindowDimensions,
+} from "react-native"
+import * as RNFS from "@dr.pogodin/react-native-fs"
+import {createShimmerPlaceholder} from "react-native-shimmer-placeholder"
+
+import {createMediaViewerSnapshot, MediaViewer} from "@/components/glasses/Gallery/MediaViewer"
+import {
+  createGalleryLoadCoordinator,
+  type GalleryLoadOptions,
+} from "@/components/glasses/Gallery/galleryLoadCoordinator"
+import {PhotoImage} from "@/components/glasses/Gallery/PhotoImage"
+import {ProgressRing} from "@/components/glasses/Gallery/ProgressRing"
+import {validateGalleryFiles} from "@/components/glasses/Gallery/validateGalleryFiles"
+import {Header, Icon, Text} from "@/components/ignite"
+import {useAppTheme} from "@/contexts/ThemeContext"
+import {useEngineSnapshot} from "@/hooks/useEngineSnapshot"
+import {useNavigationStore} from "@/stores/navigation"
+import {isRTL, translate} from "@/i18n"
+import {engine, MediaLibraryPermissions, SETTINGS, useSetting} from "@mentra/engine"
+import {cameraRollExportCoordinator, localStorageService} from "@mentra/engine-host-internal"
+import {spacing, ThemedStyle} from "@/theme"
+import {PhotoInfo} from "@/types/asg"
+import Share from "react-native-share"
+import showAlert, {showBluetoothAlert} from "@/utils/AlertUtils"
+import {logPermissionAlert} from "@/utils/permissionLog"
+import {canShareGallerySelection, MAX_GALLERY_SHARE_ITEMS} from "@/utils/galleryShareLimits"
+import {SettingsNavigationUtils} from "@/utils/SettingsNavigationUtils"
+import {ENABLE_TEST_GALLERY_DATA, TEST_GALLERY_ITEMS} from "@/utils/testGalleryData"
+import {useSaferAreaInsets} from "@/contexts/SaferAreaContext"
 
 // @ts-ignore
 const ShimmerPlaceholder = createShimmerPlaceholder(LinearGradient)
-import showAlert from "@/utils/AlertUtils"
-import {translate} from "@/i18n"
-import {shareFile} from "@/utils/FileUtils"
-import MaterialCommunityIcons from "react-native-vector-icons/MaterialCommunityIcons"
-import bridge from "@/bridge/MantleBridge"
-import WifiManager from "react-native-wifi-reborn"
-import GlobalEventEmitter from "@/utils/GlobalEventEmitter"
-import {networkConnectivityService, NetworkStatus} from "@/services/asg/networkConnectivityService"
-import {Header, Text} from "@/components/ignite"
-import * as Linking from "expo-linking"
-import {MediaLibraryPermissions} from "@/utils/MediaLibraryPermissions"
-import {gallerySettingsService} from "@/services/asg/gallerySettingsService"
-import {hasGallery} from "@/config/glassesFeatures"
 
 // Gallery timing constants
 const TIMING = {
   PROGRESS_RING_DISPLAY_MS: 3000, // How long to show completed/failed progress rings
-  SYNC_COMPLETE_DISPLAY_MS: 1000, // How long to show "Sync complete!" message
   ALERT_DELAY_MS: 100, // Delay before showing alerts to allow UI to settle
-  HOTSPOT_LOAD_DELAY_MS: 500, // Delay before loading photos after hotspot connects
-  RETRY_AFTER_RATE_LIMIT_MS: 5000, // Delay before retrying after 429 rate limit
 } as const
+const ITEM_SPACING = 2
 
-// Gallery state machine states
-enum GalleryState {
-  INITIALIZING = "initializing",
-  QUERYING_GLASSES = "querying_glasses",
-  NO_MEDIA_ON_GLASSES = "no_media_on_glasses",
-  MEDIA_AVAILABLE = "media_available",
-  REQUESTING_HOTSPOT = "requesting_hotspot",
-  WAITING_FOR_WIFI_PROMPT = "waiting_for_wifi_prompt",
-  USER_CANCELLED_WIFI = "user_cancelled_wifi",
-  CONNECTING_TO_HOTSPOT = "connecting_to_hotspot",
-  CONNECTED_LOADING = "connected_loading",
-  READY_TO_SYNC = "ready_to_sync",
-  SYNCING = "syncing",
-  SYNC_COMPLETE = "sync_complete",
-  ERROR = "error",
+/** Format video duration in milliseconds to m:ss display string */
+function formatDuration(ms: number): string {
+  const totalSeconds = Math.floor(ms / 1000)
+  const minutes = Math.floor(totalSeconds / 60)
+  const seconds = totalSeconds % 60
+  return `${minutes}:${seconds.toString().padStart(2, "0")}`
 }
 
 interface GalleryItem {
@@ -69,832 +77,788 @@ interface GalleryItem {
   isOnServer?: boolean
 }
 
+const getGalleryItemType = (item: GalleryItem) => item.type
+const getGalleryItemKey = (item: GalleryItem) => item.id
+
 export function GalleryScreen() {
-  const {status} = useCoreStatus()
-  const {goBack, push} = useNavigationHistory()
+  const {push} = useNavigationStore.getState()
   const {theme, themed} = useAppTheme()
+  const insets = useSaferAreaInsets()
 
   // Column calculation - 3 per row like Google Photos / Apple Photos
-  const screenWidth = Dimensions.get("window").width
-  const ITEM_SPACING = 2 // Minimal spacing between items (1-2px hairline)
+  const {width: screenWidth} = useWindowDimensions()
+  const HORIZONTAL_PADDING = spacing.s3 * 2 // Padding on left and right edges (12px * 2 = 24px)
   const numColumns = screenWidth < 320 ? 2 : 3 // 2 columns for very small screens, otherwise 3
-  const itemWidth = (screenWidth - ITEM_SPACING * (numColumns - 1)) / numColumns
+  const itemWidth = (screenWidth - HORIZONTAL_PADDING - ITEM_SPACING * (numColumns - 1)) / numColumns
+  const [defaultWearable] = useSetting(SETTINGS.default_wearable.key)
+  const features = getModelCapabilities(defaultWearable)
+  const glassesConnected =
+    useEngineSnapshot(engine.glasses.status, (onChange) => engine.glasses.onStatus(onChange)).state === "connected"
 
-  const [networkStatus] = useState<NetworkStatus>(networkConnectivityService.getStatus())
+  const galleryStatus = useEngineSnapshot(engine.gallery.status, (onChange) => engine.gallery.onStatus(onChange))
+  const syncState = galleryStatus.syncState
+  const currentFile = galleryStatus.currentFile
+  const currentFileProgress = galleryStatus.currentFileProgress
+  const completedFiles = galleryStatus.completedFiles
+  const totalFiles = galleryStatus.totalFiles
+  const failedFiles = galleryStatus.failedFiles
+  const processingFiles = useMemo(() => new Set(galleryStatus.processingFiles), [galleryStatus.processingFiles])
+  const processedFiles = galleryStatus.processedFiles
+  const syncQueue = galleryStatus.queue
+  const glassesGalleryStatus = galleryStatus.glassesGallery
 
-  // Memoize connection values
-  const connectionInfo = useMemo(() => {
-    const glassesInfo = status.glasses_info
-    if (!glassesInfo) return {}
-
-    return {
-      isHotspotEnabled: glassesInfo.glasses_hotspot_enabled,
-      hotspotSsid: glassesInfo.glasses_hotspot_ssid,
-      hotspotPassword: glassesInfo.glasses_hotspot_password,
-      hotspotGatewayIp: glassesInfo.glasses_hotspot_gateway_ip,
-    }
-  }, [status.glasses_info])
-
-  const {hotspotSsid, hotspotPassword, hotspotGatewayIp, isHotspotEnabled} = connectionInfo
-
-  // Permission state
-  const [hasMediaLibraryPermission, setHasMediaLibraryPermission] = useState(false)
-  const [isRequestingPermission, setIsRequestingPermission] = useState(false)
-
-  // State machine
-  const [galleryState, setGalleryState] = useState<GalleryState>(GalleryState.INITIALIZING)
-  const [errorMessage, setErrorMessage] = useState<string | null>(null)
-
-  const transitionToState = (newState: GalleryState) => {
-    console.log(`[GalleryScreen] State transition: ${galleryState} → ${newState}`)
-    setGalleryState(newState)
-  }
+  // Permission state - no longer blocking, permission is requested lazily when saving
+  const [_hasMediaLibraryPermission, setHasMediaLibraryPermission] = useState(false)
 
   // Data state
-  const [totalServerCount, setTotalServerCount] = useState(0)
-  const [loadedServerPhotos, setLoadedServerPhotos] = useState<Map<number, PhotoInfo>>(new Map())
   const [downloadedPhotos, setDownloadedPhotos] = useState<PhotoInfo[]>([])
   const [selectedPhoto, setSelectedPhoto] = useState<PhotoInfo | null>(null)
-  const [syncProgress, setSyncProgress] = useState<{
-    current: number
-    total: number
-    message: string
-    fileProgress?: number
-  } | null>(null)
+  const [viewerPhotos, setViewerPhotos] = useState<PhotoInfo[]>([])
+  const [viewerInitialIndex, setViewerInitialIndex] = useState(0)
+  const galleryPhotosRef = useRef<GalleryItem[]>([])
+  const galleryLoadCoordinator = useMemo(() => createGalleryLoadCoordinator(), [])
+
+  // Photo sync states for UI (progress rings on thumbnails)
   const [photoSyncStates, setPhotoSyncStates] = useState<
     Map<
       string,
       {
-        status: "pending" | "downloading" | "completed" | "failed"
+        status: "pending" | "downloading" | "processing" | "completed" | "failed"
         progress: number
       }
     >
   >(new Map())
-  const [glassesGalleryStatus, setGlassesGalleryStatus] = useState<{
-    photos: number
-    videos: number
-    total: number
-    has_content: boolean
-  } | null>(null)
 
-  // Track if gallery opened the hotspot
-  const galleryOpenedHotspotRef = useRef(false)
-  const [galleryOpenedHotspot, setGalleryOpenedHotspot] = useState(false)
+  // Selection mode state
+  const [isSelectionMode, setIsSelectionMode] = useState(false)
+  const [selectedPhotos, setSelectedPhotos] = useState<Set<string>>(new Set())
 
-  // Track loaded ranges
-  const loadedRanges = useRef<Set<string>>(new Set())
-  const loadingRanges = useRef<Set<string>>(new Set())
-  const syncTriggeredRef = useRef(false)
-  const PAGE_SIZE = 20
+  // Initial loading state for first gallery load
+  const [isInitialLoading, setIsInitialLoading] = useState(true)
+  const [loadingPhotoCount, setLoadingPhotoCount] = useState(0)
+  const [showLoadingPlaceholders, setShowLoadingPlaceholders] = useState(false)
 
-  // Load downloaded photos
-  const loadDownloadedPhotos = useCallback(async () => {
-    try {
-      const downloadedFiles = await localStorageService.getDownloadedFiles()
-      const photoInfos = Object.values(downloadedFiles).map(file => localStorageService.convertToPhotoInfo(file))
-      setDownloadedPhotos(photoInfos)
-    } catch (err) {
-      console.error("Error loading downloaded photos:", err)
-    }
+  // Post-sync validation state
+  const [isValidating, setIsValidating] = useState(false)
+  const [validatingCount, setValidatingCount] = useState(0)
+
+  // Animation for smooth transition from placeholders to photos
+  const fadeAnim = useRef(new Animated.Value(1)).current
+
+  // Render the island gallery sync's structured notices (it no longer shows its own
+  // alerts). The host owns the alert text/buttons/i18n + the OS-settings deep-links.
+  useEffect(() => {
+    return engine.gallery.onNotice((notice) => {
+      switch (notice.code) {
+        case "glasses_disconnected":
+          showAlert("Glasses Disconnected", "Please connect your glasses before syncing the gallery.", [{text: "OK"}])
+          break
+        case "insufficient_storage":
+          showAlert(
+            "Insufficient Storage",
+            `Only ${notice.data?.freeSpaceMB ?? 0} MB free. Please free up at least 500 MB before syncing.`,
+            [{text: "OK"}],
+          )
+          break
+        case "wifi_initializing":
+          showAlert("Please Wait", "Wi-Fi is initializing. Please wait a moment before trying to sync again.", [
+            {text: "OK"},
+          ])
+          break
+        case "wifi_off":
+          showAlert(
+            "Wi-Fi is disabled",
+            "Please enable Wi-Fi to sync photos and videos from your glasses. Would you like to open Wi-Fi settings?",
+            [
+              // Cancel arms nothing — the island only arms the retry/cooldown via ack().
+              {text: "Cancel", style: "cancel"},
+              {
+                text: "Open Settings",
+                onPress: () => {
+                  // Affirmative choice → let the island arm its WiFi auto-retry + cooldown,
+                  // then navigate to OS settings (host-owned UI).
+                  notice.ack?.()
+                  void SettingsNavigationUtils.openWifiSettings()
+                },
+              },
+            ],
+            {cancelable: false},
+          )
+          break
+        case "location_services_off":
+          logPermissionAlert("location", notice.data?.systemAnswer, notice.code)
+          showAlert(
+            "Location Services Required",
+            "Android requires Location Services to be enabled to connect to your glasses’ Wi-Fi hotspot. Would you like to enable them?",
+            [
+              {text: "Cancel", style: "cancel"},
+              {text: "Enable", onPress: () => void SettingsNavigationUtils.showLocationServicesDialog()},
+            ],
+            {cancelable: false},
+          )
+          break
+        case "local_network_permission_required":
+          logPermissionAlert("local_network", notice.data?.systemAnswer, notice.code)
+          showAlert(
+            "Local Network Access Required",
+            "Allow Local Network access to sync with your glasses. If you denied it before, turn it on in Settings, or cancel the sync.",
+            [
+              {text: "Cancel Sync", style: "cancel", onPress: () => void engine.gallery.cancel()},
+              {text: "Open Settings", onPress: () => void SettingsNavigationUtils.openAppSettings()},
+            ],
+          )
+          break
+        case "camera_roll_permission_required":
+          logPermissionAlert("photo_library", notice.data?.systemAnswer, notice.code)
+          showAlert(
+            "Camera Roll Access Required",
+            "Automatic saving is enabled. Allow photo-library access, or turn automatic saving off in Gallery Settings before syncing.",
+            [
+              {text: "Cancel", style: "cancel"},
+              {text: "Open Settings", onPress: () => void SettingsNavigationUtils.openAppSettings()},
+            ],
+          )
+          break
+        case "bluetooth_off":
+          // Same copy the host's old pre-sync connectivity gate showed.
+          logPermissionAlert("bluetooth", notice.data?.systemAnswer, notice.code)
+          showBluetoothAlert(
+            translate("pairing:connectionIssueTitle"),
+            "Bluetooth is required to connect to glasses. Please enable Bluetooth and try again.",
+          )
+          break
+        case "connect_to_glasses": {
+          const ssid = (notice.data?.ssid as string) ?? ""
+          const message =
+            notice.data?.platform === "ios"
+              ? translate("glasses:wifiJoinExplanationIos", {ssid})
+              : translate("glasses:wifiJoinExplanationAndroid", {ssid})
+          showAlert(translate("glasses:connectToGlassesTitle"), message, [
+            {text: translate("common:ok"), onPress: () => notice.ack?.()},
+          ])
+          break
+        }
+      }
+    })
   }, [])
 
-  // Initial load - get total count and first batch
-  const loadInitialPhotos = useCallback(
-    async (overrideServerIp?: string) => {
-      const serverIp = overrideServerIp || hotspotGatewayIp
-      const hasConnection = overrideServerIp || (isHotspotEnabled && hotspotGatewayIp)
+  // DEBUG: Log state changes
+  useEffect(() => {
+    console.log("[GalleryScreen] 🔍 STATE CHANGE - isInitialLoading:", isInitialLoading)
+  }, [isInitialLoading])
 
-      if (!hasConnection || !serverIp) {
-        console.log("[GalleryScreen] Glasses not connected")
-        setTotalServerCount(0)
-        if (galleryState === GalleryState.CONNECTED_LOADING) {
-          transitionToState(GalleryState.NO_MEDIA_ON_GLASSES)
-        }
-        return
-      }
+  useEffect(() => {
+    console.log("[GalleryScreen] 🔍 STATE CHANGE - showLoadingPlaceholders:", showLoadingPlaceholders)
+  }, [showLoadingPlaceholders])
 
-      if (galleryState !== GalleryState.CONNECTED_LOADING) {
-        transitionToState(GalleryState.CONNECTED_LOADING)
-      }
+  useEffect(() => {
+    console.log("[GalleryScreen] 🔍 STATE CHANGE - loadingPhotoCount:", loadingPhotoCount)
+  }, [loadingPhotoCount])
 
-      try {
-        asgCameraApi.setServer(serverIp, 8089)
-        const result = await asgCameraApi.getGalleryPhotos(PAGE_SIZE, 0)
+  useEffect(() => {
+    console.log("[GalleryScreen] 🔍 STATE CHANGE - downloadedPhotos.length:", downloadedPhotos.length)
+  }, [downloadedPhotos.length])
 
-        setTotalServerCount(result.totalCount)
-
-        if (result.totalCount === 0) {
-          console.log("[GalleryScreen] No photos on glasses")
-          transitionToState(GalleryState.NO_MEDIA_ON_GLASSES)
-          return
-        }
-
-        const newMap = new Map<number, PhotoInfo>()
-        result.photos.forEach((photo, index) => {
-          newMap.set(index, photo)
-        })
-        setLoadedServerPhotos(newMap)
-        loadedRanges.current.add("0-19")
-        transitionToState(GalleryState.READY_TO_SYNC)
-      } catch (err) {
-        console.error("[GalleryScreen] Failed to load initial photos:", err)
-        setTotalServerCount(0)
-
-        let errorMsg = "Failed to load photos"
-        if (err instanceof Error) {
-          if (err.message.includes("429")) {
-            errorMsg = "Server is busy, please try again in a moment"
-            setTimeout(() => {
-              if (galleryState === GalleryState.ERROR) {
-                console.log("[GalleryScreen] Retrying after rate limit...")
-                transitionToState(GalleryState.CONNECTED_LOADING)
-                loadInitialPhotos()
-              }
-            }, TIMING.RETRY_AFTER_RATE_LIMIT_MS)
-          } else if (err.message.includes("400")) {
-            errorMsg = "Invalid request to server"
-          } else {
-            errorMsg = err.message
-          }
-        }
-
-        setErrorMessage(errorMsg)
-        transitionToState(GalleryState.ERROR)
-      }
-    },
-    [galleryState, isHotspotEnabled, hotspotGatewayIp],
-  )
-
-  // Load photos for specific indices
-  const loadPhotosForIndices = useCallback(
-    async (indices: number[]) => {
-      if (!isHotspotEnabled || !hotspotGatewayIp || indices.length === 0) return
-
-      const unloadedIndices = indices.filter(i => !loadedServerPhotos.has(i))
-      if (unloadedIndices.length === 0) return
-
-      const sortedIndices = [...unloadedIndices].sort((a, b) => a - b)
-      const minIndex = sortedIndices[0]
-      const maxIndex = sortedIndices[sortedIndices.length - 1]
-      const rangeKey = `${minIndex}-${maxIndex}`
-
-      if (loadingRanges.current.has(rangeKey) || loadedRanges.current.has(rangeKey)) return
-
-      loadingRanges.current.add(rangeKey)
-
-      try {
-        asgCameraApi.setServer(hotspotGatewayIp, 8089)
-        const limit = maxIndex - minIndex + 1
-        const result = await asgCameraApi.getGalleryPhotos(limit, minIndex)
-
-        setLoadedServerPhotos(prev => {
-          const newMap = new Map(prev)
-          result.photos.forEach((photo, i) => {
-            newMap.set(minIndex + i, photo)
-          })
-          return newMap
-        })
-
-        loadedRanges.current.add(rangeKey)
-      } catch (err) {
-        console.error(`[GalleryScreen] Failed to load range ${rangeKey}:`, err)
-      } finally {
-        loadingRanges.current.delete(rangeKey)
-      }
-    },
-    [isHotspotEnabled, hotspotGatewayIp, loadedServerPhotos],
-  )
-
-  // Sync files from server
-  const handleSync = async () => {
-    const hasConnection = isHotspotEnabled && hotspotGatewayIp
-    const serverIp = hotspotGatewayIp
-
-    if (!hasConnection || !serverIp) {
-      showAlert("Cannot Sync", "Your glasses are not connected. Please connect them to WiFi or enable hotspot.", [
-        {text: translate("common:ok")},
-      ])
-      return
-    }
-
-    transitionToState(GalleryState.SYNCING)
-    setSyncProgress(null)
-
+  // Load downloaded photos (validates files exist and cleans up stale entries)
+  const performGalleryLoad = useCallback(async () => {
+    const loadStartTime = Date.now()
+    console.log("[GalleryScreen] ⏱️ LOAD START at", loadStartTime)
     try {
-      console.log(`[GalleryScreen] Starting sync with server IP: ${serverIp}`)
-      asgCameraApi.setServer(serverIp, 8089)
-
-      const syncState = await localStorageService.getSyncState()
-      const syncResponse = await asgCameraApi.syncWithServer(syncState.client_id, syncState.last_sync_time, true)
-
-      const syncData = syncResponse.data || syncResponse
-
-      if (!syncData.changed_files || syncData.changed_files.length === 0) {
-        console.log("Sync Complete - no new files")
-        // Stop hotspot if gallery opened it
-        if (galleryOpenedHotspot) {
-          console.log("[GalleryScreen] No files to sync, closing hotspot...")
-          await handleStopHotspot()
-        }
-        transitionToState(GalleryState.SYNC_COMPLETE)
-        return
-      }
-
-      // Initialize photo sync states
-      const initialSyncStates = new Map()
-      syncData.changed_files.forEach(photo => {
-        initialSyncStates.set(photo.name, {
-          status: "pending" as const,
-          progress: 0,
-        })
-      })
-      setPhotoSyncStates(initialSyncStates)
-
-      setSyncProgress({
-        current: 0,
-        total: syncData.changed_files.length,
-        message: "Downloading files...",
-      })
-
-      const downloadResult = await asgCameraApi.batchSyncFiles(
-        syncData.changed_files,
-        true,
-        (current, total, fileName, fileProgress) => {
-          console.log(`[GalleryScreen] Progress callback: ${fileName} - ${fileProgress}% (${current}/${total})`)
-
-          // Use requestAnimationFrame to ensure immediate UI updates
-          requestAnimationFrame(() => {
-            // Update individual photo progress
-            setPhotoSyncStates(prev => {
-              const newStates = new Map(prev)
-
-              // Update the current file being downloaded
-              newStates.set(fileName, {
-                status: "downloading",
-                progress: fileProgress || 0,
-              })
-
-              // Mark previously completed files as completed (if not already marked)
-              for (let i = 0; i < current - 1; i++) {
-                const completedFileName = syncData.changed_files[i]?.name
-                if (completedFileName && !newStates.has(completedFileName)) {
-                  newStates.set(completedFileName, {
-                    status: "completed",
-                    progress: 100,
-                  })
-                }
-              }
-
-              // If this is the last file and progress is 100%, mark it as completed
-              if (current === total && fileProgress === 100) {
-                newStates.set(fileName, {
-                  status: "completed",
-                  progress: 100,
-                })
-              }
-
-              // Mark previous files as completed when moving to next file
-              if (fileProgress === 0 && current > 1) {
-                // Mark the previous file as completed
-                const previousFileName = syncData.changed_files[current - 2]?.name
-                if (previousFileName) {
-                  newStates.set(previousFileName, {
-                    status: "completed",
-                    progress: 100,
-                  })
-                }
-              }
-
-              console.log(`[GalleryScreen] Updated sync states:`, Array.from(newStates.entries()))
-              return newStates
-            })
-
-            setSyncProgress({
-              current,
-              total,
-              message: `Downloading ${fileName}...`,
-              fileProgress,
-            })
-          })
-        },
+      // console.log("[GalleryScreen] 🔍 Loading downloaded photos from storage...")
+      const downloadedFiles = await localStorageService.getDownloadedFiles()
+      const metadataLoadTime = Date.now()
+      console.log(
+        "[GalleryScreen] ⏱️ METADATA LOADED at",
+        metadataLoadTime,
+        "- took",
+        metadataLoadTime - loadStartTime,
+        "ms",
       )
 
-      const glassesModel = status.glasses_info?.model_name
+      const totalFromStorage = Object.keys(downloadedFiles).length
+      console.log(`[GalleryScreen] 📦 Found ${totalFromStorage} files in storage metadata`)
 
-      // Save downloaded files but keep progress states visible
-      for (const photoInfo of downloadResult.downloaded) {
-        const downloadedFile = localStorageService.convertToDownloadedFile(
-          photoInfo,
-          photoInfo.filePath || "",
-          photoInfo.thumbnailPath,
-          glassesModel,
-        )
-        await localStorageService.saveDownloadedFile(downloadedFile)
+      // Set count immediately for placeholder display (FAST - no file validation yet)
+      setLoadingPhotoCount(totalFromStorage)
+      console.log("[GalleryScreen] ⏱️ SET loadingPhotoCount to", totalFromStorage)
+
+      // Show validating status only for newly downloaded photos from this sync session
+      // Use completedFiles from sync store (photos downloaded this session) instead of total gallery count
+      if (completedFiles > 0) {
+        setIsValidating(true)
+        setValidatingCount(completedFiles)
+        console.log(`[GalleryScreen] 🔄 Validating ${completedFiles} newly downloaded pictures`)
       }
 
-      // Auto-save to camera roll if enabled
-      const shouldAutoSave = await gallerySettingsService.getAutoSaveToCameraRoll()
-      if (shouldAutoSave) {
-        console.log("[GalleryScreen] Auto-saving photos to camera roll...")
-        let savedCount = 0
-        let failedCount = 0
+      const validPhotoInfos: PhotoInfo[] = []
+      const staleFileNames: string[] = []
 
-        for (const photoInfo of downloadResult.downloaded) {
-          const filePath = photoInfo.filePath || localStorageService.getPhotoFilePath(photoInfo.name)
-          const success = await MediaLibraryPermissions.saveToLibrary(filePath)
-          if (success) {
-            savedCount++
-          } else {
-            failedCount++
+      // Check all files with bounded concurrency. Scheduling thousands of native
+      // exists/stat calls together overwhelms the Android bridge on large galleries.
+      // Returns one of three states per entry:
+      //   "ok"           — keep the metadata, file is present and non-empty
+      //   "stale"        — drop the metadata (file missing OR zero-byte)
+      //   "unknown"      — keep the metadata (transient stat error; don't lose entries)
+      // Zero-byte files also flag for disk unlink so they don't accumulate.
+      const validationResults = await validateGalleryFiles(Object.entries(downloadedFiles))
+
+      // Process results
+      const filesToUnlink: string[] = []
+      for (const result of validationResults) {
+        if (result.status === "ok" || result.status === "unknown") {
+          validPhotoInfos.push(localStorageService.convertToPhotoInfo(result.file))
+        } else {
+          console.log(`[GalleryScreen] Cleaning up stale entry for missing file: ${result.name}`)
+          staleFileNames.push(result.name)
+          if (result.shouldUnlink) {
+            filesToUnlink.push(result.file.filePath)
           }
         }
+      }
 
-        console.log(`[GalleryScreen] Saved ${savedCount}/${downloadResult.downloaded.length} photos to camera roll`)
-        if (failedCount > 0) {
-          console.warn(`[GalleryScreen] Failed to save ${failedCount} photos to camera roll`)
+      // Preserve stale metadata for path recovery/support instead of deleting the only record.
+      for (const fileName of staleFileNames) {
+        await localStorageService.quarantineDownloadedFile(fileName, "local media missing or empty during gallery load")
+      }
+
+      // Also unlink zero-byte files from disk so they don't accumulate.
+      for (const path of filesToUnlink) {
+        try {
+          await RNFS.unlink(path)
+        } catch (unlinkError) {
+          console.warn(`[GalleryScreen] Failed to unlink zero-byte file ${path}:`, unlinkError)
         }
       }
 
-      // Keep all progress states visible for a moment to show completion
-      setTimeout(() => {
-        setPhotoSyncStates(new Map())
-      }, TIMING.PROGRESS_RING_DISPLAY_MS)
+      if (staleFileNames.length > 0) {
+        console.log(`[GalleryScreen] Cleaned up ${staleFileNames.length} stale photo entries`)
+      }
 
-      // Mark failed photos
-      for (const failedFileName of downloadResult.failed) {
-        setPhotoSyncStates(prev => {
-          const newStates = new Map(prev)
-          newStates.set(failedFileName, {
-            status: "failed",
+      const validationCompleteTime = Date.now()
+      console.log(
+        "[GalleryScreen] ⏱️ VALIDATION COMPLETE at",
+        validationCompleteTime,
+        "- took",
+        validationCompleteTime - loadStartTime,
+        "ms",
+      )
+      console.log(`[GalleryScreen] ✅ Loaded ${validPhotoInfos.length} valid photos`)
+
+      // Add test data in development mode
+      if (ENABLE_TEST_GALLERY_DATA) {
+        console.log(`[GalleryScreen] 🧪 Adding ${TEST_GALLERY_ITEMS.length} test items for development`)
+        const allPhotos = [...TEST_GALLERY_ITEMS, ...validPhotoInfos]
+        setDownloadedPhotos(allPhotos)
+      } else {
+        setDownloadedPhotos(validPhotoInfos)
+      }
+
+      const finalTime = Date.now()
+      console.log("[GalleryScreen] ⏱️ LOAD COMPLETE at", finalTime, "- TOTAL TIME:", finalTime - loadStartTime, "ms")
+
+      // Clear validation state
+      setIsValidating(false)
+      setValidatingCount(0)
+    } catch (err) {
+      console.error("Error loading downloaded photos:", err)
+      // Clear validation state on error too
+      setIsValidating(false)
+      setValidatingCount(0)
+    }
+  }, [completedFiles])
+
+  // Mount and focus can share their lifecycle scan. Calls after a storage mutation
+  // (sync completion or deletion) queue one fresh pass if a scan is already active.
+  const loadDownloadedPhotos = useCallback(
+    (options?: GalleryLoadOptions) => galleryLoadCoordinator.run(performGalleryLoad, options),
+    [galleryLoadCoordinator, performGalleryLoad],
+  )
+
+  // Initialize pending status for all files when sync starts
+  useEffect(() => {
+    if (syncState === "syncing" && syncQueue.length > 0) {
+      // On first render of syncing state, initialize all files as pending
+      setPhotoSyncStates((prev) => {
+        // Only initialize if we don't have states yet (avoid overwriting progress)
+        if (prev.size === 0) {
+          const initialStates = new Map()
+          syncQueue.forEach((file) => {
+            initialStates.set(file.name, {
+              status: "pending" as const,
+              progress: 0,
+            })
+          })
+          console.log(`[GalleryScreen] Initialized ${syncQueue.length} files as pending`)
+          return initialStates
+        }
+        return prev
+      })
+    }
+  }, [syncState, syncQueue])
+
+  // Update photo sync states based on store state
+  useEffect(() => {
+    if (syncState !== "syncing") {
+      // Clear photo sync states when not syncing (after a delay to show completion)
+      // But only if processing queue is also empty
+      if (syncState === "complete" || syncState === "cancelled" || syncState === "error") {
+        setTimeout(() => {
+          setPhotoSyncStates(new Map())
+        }, TIMING.PROGRESS_RING_DISPLAY_MS)
+      }
+      return
+    }
+
+    setPhotoSyncStates((prev) => {
+      const newStates = new Map(prev)
+
+      // Update current downloading file
+      if (currentFile) {
+        if (currentFileProgress >= 100) {
+          // Download done — will transition to processing via processingFiles
+          newStates.delete(currentFile)
+        } else {
+          newStates.set(currentFile, {
+            status: "downloading",
+            progress: currentFileProgress,
+          })
+        }
+      }
+
+      // Remove completed files (fully processed)
+      for (let i = 0; i < completedFiles; i++) {
+        const completedFileName = syncQueue[i]?.name
+        if (completedFileName && !processingFiles.has(completedFileName)) {
+          newStates.delete(completedFileName)
+        }
+      }
+
+      // Mark files currently being processed
+      for (const processingFileName of processingFiles) {
+        // Don't overwrite download state (it's still downloading)
+        if (processingFileName !== currentFile) {
+          newStates.set(processingFileName, {
+            status: "processing",
             progress: 0,
           })
-          return newStates
+        }
+      }
+
+      // Mark failed files
+      for (const failedFileName of failedFiles) {
+        newStates.set(failedFileName, {
+          status: "failed",
+          progress: 0,
         })
       }
 
-      // Remove failed progress rings after a delay to show error state
-      if (downloadResult.failed.length > 0) {
-        setTimeout(() => {
-          setPhotoSyncStates(prev => {
-            const newStates = new Map(prev)
-            for (const failedFileName of downloadResult.failed) {
-              newStates.delete(failedFileName)
-            }
-            return newStates
-          })
-        }, TIMING.PROGRESS_RING_DISPLAY_MS)
-      }
+      return newStates
+    })
+  }, [syncState, currentFile, currentFileProgress, completedFiles, failedFiles, processingFiles, syncQueue])
 
-      // Files are now deleted immediately after each successful download in batchSyncFiles
-      if (downloadResult.downloaded.length > 0) {
-        console.log(
-          `[GalleryScreen] Successfully synced ${downloadResult.downloaded.length} files (deleted from glasses after each download)`,
-        )
-      }
+  // Reload photos when sync completes to populate downloadedPhotos state
+  // This ensures all photos (old + new) are visible in the gallery
+  useEffect(() => {
+    if (syncState === "complete") {
+      console.log("[GalleryScreen] 🔄 Sync complete - reloading all photos from storage")
+      loadDownloadedPhotos()
+    }
+  }, [syncState, loadDownloadedPhotos])
 
-      await localStorageService.updateSyncState({
-        last_sync_time: syncData.server_time,
-        total_downloaded: syncState.total_downloaded + downloadResult.downloaded.length,
-        total_size: syncState.total_size + downloadResult.total_size,
-      })
+  // Exit selection mode
+  // Memoized for stable reference in other callbacks
+  const exitSelectionMode = useCallback(() => {
+    setIsSelectionMode(false)
+    setSelectedPhotos(new Set())
+  }, [])
 
-      // Load downloaded photos first to ensure smooth transition
-      await loadDownloadedPhotos()
-
-      // Clear sync progress states (progress rings no longer needed)
-      setPhotoSyncStates(new Map())
-      setSyncProgress(null)
-
-      // Show brief success state
-      transitionToState(GalleryState.SYNC_COMPLETE)
-
-      // Stop hotspot if gallery opened it
-      if (galleryOpenedHotspot) {
-        console.log("[GalleryScreen] Sync completed with files, closing hotspot...")
-        try {
-          await handleStopHotspot()
-          console.log("[GalleryScreen] Hotspot closed successfully after sync")
-        } catch (error) {
-          console.error("[GalleryScreen] Failed to close hotspot after sync:", error)
-        }
-      }
-
-      // Gradually clear server state after downloads are loaded
-      setTimeout(() => {
-        setLoadedServerPhotos(new Map())
-        setTotalServerCount(0)
-        loadedRanges.current.clear()
-        loadingRanges.current.clear()
-        transitionToState(GalleryState.NO_MEDIA_ON_GLASSES)
-      }, TIMING.SYNC_COMPLETE_DISPLAY_MS)
-    } catch (err) {
-      let errorMsg = "Sync failed"
-      if (err instanceof Error) {
-        if (err.message.includes("429")) {
-          errorMsg = "Server is busy, please try again in a moment"
-        } else if (err.message.includes("400")) {
-          errorMsg = "Invalid sync request"
+  // Toggle photo selection
+  // Memoized for stable reference in handlePhotoPress
+  const togglePhotoSelection = useCallback(
+    (photoName: string) => {
+      setSelectedPhotos((prev) => {
+        const newSet = new Set(prev)
+        if (newSet.has(photoName)) {
+          newSet.delete(photoName)
+          // Exit selection mode if no photos are selected
+          if (newSet.size === 0) {
+            setTimeout(() => exitSelectionMode(), 0)
+          }
         } else {
-          errorMsg = err.message
+          newSet.add(photoName)
         }
+        return newSet
+      })
+    },
+    [exitSelectionMode],
+  )
+
+  // Enter selection mode
+  // Memoized for stable reference in renderPhotoItem
+  const enterSelectionMode = useCallback((photoName: string) => {
+    setIsSelectionMode(true)
+    setSelectedPhotos(new Set([photoName]))
+  }, [])
+
+  // Handle photo selection - direct open (no fancy transition)
+  // Memoized for stable reference to prevent FlatList re-renders
+  const handlePhotoPress = useCallback(
+    (item: GalleryItem) => {
+      if (!item.photo) return
+
+      // If in selection mode, toggle selection
+      if (isSelectionMode) {
+        togglePhotoSelection(item.photo.name)
+        return
       }
 
-      setErrorMessage(errorMsg)
-      if (!errorMsg.includes("busy")) {
-        showAlert("Sync Error", errorMsg, [{text: translate("common:ok")}])
+      // Prevent opening photos that are currently being downloaded (but allow completed ones)
+      const itemSyncState = photoSyncStates.get(item.photo.name)
+      if (itemSyncState && (itemSyncState.status === "downloading" || itemSyncState.status === "pending")) {
+        console.log(`[GalleryScreen] Photo ${item.photo.name} is being synced, preventing open`)
+        return
       }
-      transitionToState(GalleryState.ERROR)
-      setSyncProgress(null)
-    }
-  }
 
-  // Handle photo selection
-  const handlePhotoPress = (item: GalleryItem) => {
-    if (!item.photo) return
+      if (item.photo.is_video && item.isOnServer) {
+        showAlert("Video Not Downloaded", "Please sync this video to your device to watch it", [
+          {text: translate("common:ok")},
+        ])
+        return
+      }
 
-    // Prevent opening photos that are currently being synced
-    const syncState = photoSyncStates.get(item.photo.name)
-    if (
-      syncState &&
-      (syncState.status === "downloading" || syncState.status === "pending" || syncState.status === "completed")
-    ) {
-      console.log(`[GalleryScreen] Photo ${item.photo.name} is being synced, preventing open`)
-      return
-    }
+      // Open MediaViewer directly (no floating transition)
+      // Snapshot the list so background gallery polling does not continually
+      // rebuild and re-render full-resolution viewer items.
+      const snapshot = createMediaViewerSnapshot(
+        galleryPhotosRef.current.map((galleryItem) => galleryItem.photo),
+        item.photo.name,
+        (photo) => {
+          const status = photoSyncStates.get(photo.name)?.status
+          return !!photo.filePath && status !== "downloading" && status !== "pending"
+        },
+      )
+      if (!snapshot) {
+        console.warn(`[GalleryScreen] Ignoring stale media selection: ${item.photo.name}`)
+        return
+      }
+      setViewerPhotos(snapshot.photos)
+      setViewerInitialIndex(snapshot.initialIndex)
+      setSelectedPhoto(item.photo)
+    },
+    [isSelectionMode, photoSyncStates, togglePhotoSelection],
+  )
 
-    if (item.photo.is_video && item.isOnServer) {
-      showAlert("Video Not Downloaded", "Please sync this video to your device to watch it", [
-        {text: translate("common:ok")},
-      ])
-      return
-    }
-    setSelectedPhoto(item.photo)
-  }
-
-  // Handle photo sharing
-  const handleSharePhoto = async (photo: PhotoInfo) => {
+  // Handle photo sharing — copies to cache dir for Android FileProvider compatibility
+  const handleSharePhoto = useCallback(async (photo: PhotoInfo) => {
     if (!photo) {
       console.error("No photo provided to share")
       return
     }
 
     try {
-      const shareUrl = photo.is_video && photo.download ? photo.download : photo.url
+      // Resolve the local file path
       let filePath = ""
-
-      if (shareUrl?.startsWith("file://")) {
-        filePath = shareUrl.replace("file://", "")
-      } else if (photo.filePath) {
+      if (photo.filePath) {
         filePath = photo.filePath.startsWith("file://") ? photo.filePath.replace("file://", "") : photo.filePath
-      } else {
-        const mediaType = photo.is_video ? "video" : "photo"
-        setSelectedPhoto(null)
-        setTimeout(() => {
-          showAlert("Info", `Please sync this ${mediaType} first to share it`, [{text: translate("common:ok")}])
-        }, TIMING.ALERT_DELAY_MS)
-        return
+      } else if (photo.download?.startsWith("file://")) {
+        filePath = photo.download.replace("file://", "")
       }
 
       if (!filePath) {
-        console.error("No valid file path found")
-        setSelectedPhoto(null)
-        setTimeout(() => {
-          showAlert("Error", "Unable to share this photo", [{text: translate("common:ok")}])
-        }, TIMING.ALERT_DELAY_MS)
+        const mediaType = photo.is_video ? "video" : "photo"
+        showAlert("Info", `Please sync this ${mediaType} first to share it`, [{text: translate("common:ok")}])
         return
       }
 
-      let shareMessage = photo.is_video ? "Check out this video" : "Check out this photo"
-      if (photo.glassesModel) {
-        shareMessage += ` taken with ${photo.glassesModel}`
+      // Verify file exists
+      const exists = await RNFS.exists(filePath)
+      if (!exists) {
+        showAlert("Error", "File not found. It may have been deleted.", [{text: translate("common:ok")}])
+        return
       }
-      shareMessage += "!"
+
+      // Copy to cache dir so react-native-share's FileProvider can access it
+      // (files in DocumentDirectoryPath aren't exposed by RNShareFileProvider)
+      const cacheDir = `${RNFS.CachesDirectoryPath}/share`
+      await RNFS.mkdir(cacheDir)
+      const basename = filePath.split("/").pop() || photo.name
+      const cachePath = `${cacheDir}/${basename}`
+      // Remove stale cache copy if it exists from a previous share
+      await RNFS.unlink(cachePath).catch(() => {})
+      await RNFS.copyFile(filePath, cachePath)
 
       const mimeType = photo.mime_type || (photo.is_video ? "video/mp4" : "image/jpeg")
-      await shareFile(filePath, mimeType, "Share Photo", shareMessage)
-      console.log("Share completed successfully")
-    } catch (error) {
-      if (error instanceof Error && error.message?.includes("FileProvider")) {
-        setSelectedPhoto(null)
-        setTimeout(() => {
-          showAlert(
-            "Sharing Not Available",
-            "File sharing will work after the next app build. For now, you can find your photos in the AugmentOS folder.",
-            [{text: translate("common:ok")}],
-          )
-        }, TIMING.ALERT_DELAY_MS)
-      } else {
-        console.error("Error sharing photo:", error)
-        setSelectedPhoto(null)
-        setTimeout(() => {
-          showAlert("Error", "Failed to share photo", [{text: translate("common:ok")}])
-        }, TIMING.ALERT_DELAY_MS)
+
+      await Share.open({
+        url: `file://${cachePath}`,
+        type: mimeType,
+        filename: photo.name,
+      })
+
+      // Clean up cache copy after share sheet closes
+      RNFS.unlink(cachePath).catch(() => {})
+    } catch (error: any) {
+      // react-native-share throws when user dismisses the share sheet — that's normal
+      if (error?.message?.includes("User did not share")) {
+        return
       }
+      console.error("Error sharing photo:", error)
+      showAlert("Error", "Failed to share. Please try again.", [{text: translate("common:ok")}])
     }
-  }
+  }, [])
 
-  // Handle hotspot request
-  const handleRequestHotspot = async () => {
-    transitionToState(GalleryState.REQUESTING_HOTSPOT)
-    try {
-      await bridge.sendCommand("set_hotspot_state", {enabled: true})
-      setGalleryOpenedHotspot(true)
-      galleryOpenedHotspotRef.current = true
-      console.log("[GalleryScreen] Gallery initiated hotspot")
-      transitionToState(GalleryState.WAITING_FOR_WIFI_PROMPT)
-    } catch (error) {
-      console.error("[GalleryScreen] Failed to start hotspot:", error)
-      setErrorMessage("Failed to start hotspot")
-      showAlert("Error", "Failed to start hotspot", [{text: "OK"}])
-      transitionToState(GalleryState.ERROR)
-    }
-  }
+  const handleCloseMediaViewer = useCallback(() => {
+    setSelectedPhoto(null)
+  }, [])
 
-  // Handle stop hotspot
-  const handleStopHotspot = async () => {
-    console.log("[GalleryScreen] Stopping hotspot...")
-    try {
-      const result = await bridge.sendCommand("set_hotspot_state", {enabled: false})
-      console.log("[GalleryScreen] Hotspot stop command sent")
-      setGalleryOpenedHotspot(false)
-      galleryOpenedHotspotRef.current = false
-      return result
-    } catch (error) {
-      console.error("[GalleryScreen] Failed to stop hotspot:", error)
-      throw error
-    }
-  }
-
-  // Handle photo deletion
-  const handleDeletePhoto = async (photo: PhotoInfo) => {
-    const hasConnection = isHotspotEnabled && hotspotGatewayIp
-
-    if (!hasConnection) {
-      showAlert("Error", "Glasses not connected", [{text: translate("common:ok")}])
+  // Handle sync button press - delegate to the island gallery service.
+  const handleSyncPress = async () => {
+    if (galleryStatus.isSyncing || galleryStatus.isStarting) {
+      console.log("[GalleryScreen] Already syncing, ignoring press")
       return
     }
 
-    showAlert("Delete Photo", `Are you sure you want to delete "${photo.name}"?`, [
-      {text: translate("common:cancel"), style: "cancel"},
-      {
-        text: translate("common:delete"),
-        style: "destructive",
-        onPress: async () => {
-          try {
-            await asgCameraApi.deleteFilesFromServer([photo.name])
-            showAlert("Success", "Photo deleted successfully!", [{text: translate("common:ok")}])
-            loadInitialPhotos()
-          } catch (err) {
-            showAlert("Error", err instanceof Error ? err.message : "Failed to delete photo", [
-              {text: translate("common:ok")},
-            ])
-          }
-        },
-      },
-    ])
+    // Check if glasses are connected before starting sync
+    if (!glassesConnected) {
+      showAlert("Glasses Disconnected", "Please connect your glasses before syncing the gallery.", [{text: "OK"}])
+      return
+    }
+
+    // Connectivity preconditions (BT adapter, Android location) live in the island
+    // sync pre-flight now — it emits structured notices that the onNotice handler
+    // above renders as alerts.
+    void engine.gallery.sync()
   }
 
-  // Handle downloaded photo deletion
-  const handleDeleteDownloadedPhoto = async (photo: PhotoInfo) => {
-    showAlert("Delete Downloaded Photo", `Are you sure you want to delete "${photo.name}" from local storage?`, [
+  // Handle deletion of selected photos
+  const handleDeleteSelectedPhotos = async () => {
+    if (selectedPhotos.size === 0) return
+
+    const selectedCount = selectedPhotos.size
+    const itemText = selectedCount === 1 ? "item" : "items"
+    const notExportedCount = await cameraRollExportCoordinator.countNotExported(Array.from(selectedPhotos))
+    const exportWarning =
+      notExportedCount > 0
+        ? ` ${notExportedCount} ${
+            notExportedCount === 1 ? "item has" : "items have"
+          } not been confirmed in your camera roll and may be permanently lost.`
+        : " Copies already saved to your camera roll will not be affected."
+
+    showAlert("Delete selected items?", `Are you sure you want to delete ${selectedCount} ${itemText}?${exportWarning}`, [
       {text: translate("common:cancel"), style: "cancel"},
       {
         text: translate("common:delete"),
         style: "destructive",
         onPress: async () => {
           try {
-            await localStorageService.deleteDownloadedFile(photo.name)
+            const photosToDelete = Array.from(selectedPhotos)
+
+            // All photos in gallery screen are local (downloaded) photos
+            // Server photos are only shown during sync
+            const localPhotos = photosToDelete
+
+            let deleteErrors: string[] = []
+            const deletedPhotoNames: string[] = []
+
+            // Delete local photos
+            if (localPhotos.length > 0) {
+              for (const photoName of localPhotos) {
+                try {
+                  const deleted = await cameraRollExportCoordinator.deleteLocalMedia(photoName)
+                  if (deleted) {
+                    deletedPhotoNames.push(photoName)
+                  } else {
+                    deleteErrors.push(`Failed to delete ${photoName} from local storage`)
+                  }
+                } catch (err) {
+                  console.error(`Error deleting local photo ${photoName}:`, err)
+                  deleteErrors.push(`Failed to delete ${photoName} from local storage`)
+                }
+              }
+              console.log(`[GalleryScreen] Deleted ${localPhotos.length} photos from local storage`)
+            }
+
+            if (deletedPhotoNames.length > 0) {
+              setDownloadedPhotos((prev) => prev.filter((photo) => !deletedPhotoNames.includes(photo.name)))
+              engine.gallery.removeFilesFromQueue(deletedPhotoNames)
+            }
+
+            // Refresh gallery
             await loadDownloadedPhotos()
-          } catch {
-            showAlert("Error", "Failed to delete photo from local storage", [{text: translate("common:ok")}])
+
+            // Exit selection mode
+            exitSelectionMode()
+
+            if (deleteErrors.length > 0) {
+              showAlert("Partial Success", deleteErrors.join(". "), [{text: translate("common:ok")}])
+            } else {
+              showAlert("Success", `${selectedCount} ${itemText} deleted successfully!`, [
+                {text: translate("common:ok")},
+              ])
+            }
+          } catch (err) {
+            console.error("Error deleting photos:", err)
+            showAlert("Error", "Failed to delete photos", [{text: translate("common:ok")}])
           }
         },
       },
     ])
   }
 
-  // Handle delete all photos
-  // const _handleDeleteAll = async () => {
-  //   const totalServerPhotos = totalServerCount
-  //   const totalLocalPhotos = downloadedPhotos.length
-  //   const totalPhotos = totalServerPhotos + totalLocalPhotos
+  // Handle sharing multiple selected photos/videos
+  const handleShareSelectedPhotos = async () => {
+    if (selectedPhotos.size === 0) return
+    if (!canShareGallerySelection(selectedPhotos.size)) {
+      showAlert(
+        "Share Limit",
+        `You can share up to ${MAX_GALLERY_SHARE_ITEMS} items at a time. You currently have ${selectedPhotos.size} selected.`,
+        [{text: translate("common:ok")}],
+      )
+      return
+    }
 
-  //   if (totalPhotos === 0) {
-  //     showAlert("No Photos", "There are no photos to delete", [{text: translate("common:ok")}])
-  //     return
-  //   }
-
-  //   const itemText = totalPhotos === 1 ? "item" : "items"
-  //   let message = `This will permanently delete all ${totalPhotos} ${itemText}`
-
-  //   if (totalServerPhotos > 0 && totalLocalPhotos > 0) {
-  //     message += ` (${totalServerPhotos} from glasses, ${totalLocalPhotos} from local storage)`
-  //   } else if (totalServerPhotos > 0) {
-  //     message += ` from your glasses`
-  //   } else {
-  //     message += ` from local storage`
-  //   }
-
-  //   message += ". This action cannot be undone."
-
-  //   showAlert("Delete All Photos", message, [
-  //     {text: translate("common:cancel"), style: "cancel"},
-  //     {
-  //       text: "Delete All",
-  //       style: "destructive",
-  //       onPress: async () => {
-  //         try {
-  //           let deleteErrors: string[] = []
-
-  //           // Delete all server photos if connected
-  //           if (totalServerPhotos > 0 && isHotspotEnabled && hotspotGatewayIp) {
-  //             try {
-  //               // Get all server photo names
-  //               const serverPhotoNames: string[] = []
-  //               for (let i = 0; i < totalServerCount; i++) {
-  //                 const photo = loadedServerPhotos.get(i)
-  //                 if (photo) {
-  //                   serverPhotoNames.push(photo.name)
-  //                 }
-  //               }
-
-  //               if (serverPhotoNames.length > 0) {
-  //                 const deleteResult = await asgCameraApi.deleteFilesFromServer(serverPhotoNames)
-  //                 if (deleteResult.failed.length > 0) {
-  //                   deleteErrors.push(`Failed to delete ${deleteResult.failed.length} photos from glasses`)
-  //                 }
-  //                 console.log(`[GalleryScreen] Deleted ${deleteResult.deleted.length} photos from server`)
-  //               }
-  //             } catch (err) {
-  //               console.error("Error deleting server photos:", err)
-  //               deleteErrors.push("Failed to delete photos from glasses")
-  //             }
-  //           }
-
-  //           // Delete all local photos
-  //           if (totalLocalPhotos > 0) {
-  //             try {
-  //               await localStorageService.clearAllFiles()
-  //               console.log(`[GalleryScreen] Cleared all local photos`)
-  //             } catch (err) {
-  //               console.error("Error deleting local photos:", err)
-  //               deleteErrors.push("Failed to delete local photos")
-  //             }
-  //           }
-
-  //           // Refresh the gallery
-  //           setLoadedServerPhotos(new Map())
-  //           setTotalServerCount(0)
-  //           loadedRanges.current.clear()
-  //           loadingRanges.current.clear()
-  //           setPhotoSyncStates(new Map())
-  //           await loadDownloadedPhotos()
-
-  //           // Refresh server photos if connected
-  //           if (isHotspotEnabled && hotspotGatewayIp) {
-  //             loadInitialPhotos()
-  //           }
-
-  //           if (deleteErrors.length > 0) {
-  //             showAlert("Partial Success", deleteErrors.join(". "), [{text: translate("common:ok")}])
-  //           } else {
-  //             showAlert("Success", "All photos deleted successfully!", [{text: translate("common:ok")}])
-  //           }
-  //         } catch {
-  //           showAlert("Error", "Failed to delete photos", [{text: translate("common:ok")}])
-  //         }
-  //       },
-  //     },
-  //   ])
-  // }
-
-  // Connect to hotspot
-  const connectToHotspot = async (ssid: string, password: string, ip: string) => {
     try {
-      console.log(`[GalleryScreen] Connecting to ${ssid}...`)
-      transitionToState(GalleryState.CONNECTING_TO_HOTSPOT)
+      const photosToShare = allPhotos.filter((p) => p.photo && selectedPhotos.has(p.photo.name)).map((p) => p.photo!)
 
-      await WifiManager.connectToProtectedSSID(ssid, password, false, false)
-      console.log("[GalleryScreen] Successfully connected to hotspot!")
+      const cacheDir = `${RNFS.CachesDirectoryPath}/share`
+      await RNFS.mkdir(cacheDir)
 
-      if (ip) {
-        asgCameraApi.setServer(ip, 8089)
-        transitionToState(GalleryState.CONNECTED_LOADING)
+      // Track resolved file paths to avoid duplicating the same physical file
+      const seenFilePaths = new Set<string>()
+      const shareUrls: string[] = []
 
-        try {
-          const currentSSID = await WifiManager.getCurrentWifiSSID()
-          console.log("[GalleryScreen] Phone's current SSID:", currentSSID)
-        } catch (error) {
-          console.log("[GalleryScreen] Failed to get current SSID:", error)
+      for (const photo of photosToShare) {
+        let filePath = ""
+        if (photo.filePath) {
+          filePath = photo.filePath.startsWith("file://") ? photo.filePath.slice("file://".length) : photo.filePath
+        } else if (photo.download?.startsWith("file://")) {
+          filePath = photo.download.slice("file://".length)
         }
 
-        setTimeout(() => {
-          loadInitialPhotos(ip)
-        }, TIMING.HOTSPOT_LOAD_DELAY_MS)
+        if (!filePath) {
+          console.warn(`[GalleryShare] Skipping ${photo.name}: no local file path`)
+          continue
+        }
+
+        // Skip duplicate file paths — prevents sharing the same physical file N times
+        if (seenFilePaths.has(filePath)) {
+          console.warn(`[GalleryShare] Skipping ${photo.name}: duplicate filePath ${filePath}`)
+          continue
+        }
+        seenFilePaths.add(filePath)
+
+        const exists = await RNFS.exists(filePath)
+        if (!exists) {
+          console.warn(`[GalleryShare] Skipping ${photo.name}: file not found at ${filePath}`)
+          continue
+        }
+
+        // Use the photo's unique name (not the basename of filePath) as the cache filename.
+        // For v2 capture-aware photos every filePath ends with the same leaf (e.g. "base.jpg.processed.jpg"),
+        // so basing the cache name on filePath.split("/").pop() would make every cache file appear
+        // identical to the receiving app even though they have different content.
+        // Prefix with a zero-padded index so two photos whose names sanitize to the same string
+        // (e.g. "My Photo!" and "My Photo?") don't collide in the cache directory.
+        const ext = filePath.includes(".") ? filePath.slice(filePath.lastIndexOf(".")) : ""
+        const safeName = photo.name.replace(/[^a-zA-Z0-9_.-]/g, "_")
+        const cacheIndex = String(shareUrls.length + 1).padStart(3, "0")
+        const cachePath = `${cacheDir}/${cacheIndex}-${safeName}${ext}`
+
+        console.log(`[GalleryShare] Copying ${photo.name}: ${filePath} → ${cachePath}`)
+        await RNFS.unlink(cachePath).catch(() => {})
+        await RNFS.copyFile(filePath, cachePath)
+        shareUrls.push(`file://${cachePath}`)
+      }
+
+      if (shareUrls.length === 0) {
+        showAlert("Info", "No files available to share. Please sync first.", [{text: translate("common:ok")}])
+        return
+      }
+
+      console.log(`[GalleryShare] Sharing ${shareUrls.length} file(s)`)
+
+      // Determine a shared MIME type so Android ACTION_SEND_MULTIPLE works correctly.
+      // Mixed image+video → "*/*"; all images → "image/*"; all videos → "video/*".
+      const hasVideo = photosToShare.some((p) => p.is_video)
+      const hasPhoto = photosToShare.some((p) => !p.is_video)
+      const mimeType = hasVideo && hasPhoto ? "*/*" : hasVideo ? "video/*" : "image/*"
+
+      await Share.open({urls: shareUrls, type: mimeType})
+
+      // Clean up cache copies
+      for (const url of shareUrls) {
+        RNFS.unlink(url.replace("file://", "")).catch(() => {})
       }
     } catch (error: any) {
-      console.log("[GalleryScreen] Failed to connect:", error)
-
-      if (
-        error?.code === "userDenied" ||
-        error?.code === "unableToConnect" ||
-        error?.message?.includes("cancel") ||
-        error?.message?.includes("approval")
-      ) {
-        console.log("[GalleryScreen] User cancelled WiFi connection")
-        transitionToState(GalleryState.USER_CANCELLED_WIFI)
-      } else if (error?.message?.includes("user has to enable wifi manually")) {
-        // Android 10+ requires manual WiFi enable
-        setErrorMessage("Please enable WiFi in your device settings first")
-        showAlert("WiFi Required", "Please enable WiFi in your device settings and try again", [{text: "OK"}])
-        transitionToState(GalleryState.USER_CANCELLED_WIFI)
-      } else {
-        setErrorMessage(error?.message || "Failed to connect to hotspot")
-        transitionToState(GalleryState.ERROR)
-      }
+      if (error?.message?.includes("User did not share")) return
+      console.error("Error sharing selected photos:", error)
+      showAlert("Error", "Failed to share. Please try again.", [{text: translate("common:ok")}])
     }
   }
 
-  // Retry hotspot connection
-  const retryHotspotConnection = () => {
-    if (!hotspotSsid || !hotspotPassword || !hotspotGatewayIp) {
-      handleRequestHotspot()
-      return
-    }
-
-    transitionToState(GalleryState.WAITING_FOR_WIFI_PROMPT)
-    connectToHotspot(hotspotSsid, hotspotPassword, hotspotGatewayIp)
-  }
-
-  // Query gallery status
-  const queryGlassesGalleryStatus = () => {
-    console.log("[GalleryScreen] Querying glasses gallery status...")
-    bridge
-      .queryGalleryStatus()
-      .catch(error => console.error("[GalleryScreen] Failed to send gallery status query:", error))
-  }
-
-  // Initial mount - check permission first
+  // Initial mount - load gallery data
   useEffect(() => {
-    const checkAndRequestPermission = async () => {
-      console.log("[GalleryScreen] Component mounted - checking media library permission")
-      const hasPermission = await MediaLibraryPermissions.checkPermission()
+    const mountTime = Date.now()
+    console.log("[GalleryScreen] ⏱️ COMPONENT MOUNTED at", mountTime)
+    console.log("[GalleryScreen] Component mounted - initializing gallery")
 
-      if (!hasPermission) {
-        setIsRequestingPermission(true)
-        const granted = await MediaLibraryPermissions.requestPermission()
-        setIsRequestingPermission(false)
+    // Check permission status in background (for state tracking, not blocking)
+    MediaLibraryPermissions.checkPermission().then((hasPermission) => {
+      setHasMediaLibraryPermission(hasPermission)
+      console.log("[GalleryScreen] Media library permission status:", hasPermission)
+    })
 
-        if (!granted) {
-          // Show alert and navigate back
-          showAlert(
-            "Permission Required",
-            "MentraOS needs permission to save photos to your camera roll. Please grant permission in Settings.",
-            [
-              {text: "Cancel", onPress: () => goBack()},
-              {
-                text: "Open Settings",
-                onPress: () => {
-                  Linking.openSettings()
-                  goBack()
-                },
-              },
-            ],
-          )
-          return
-        }
-      }
+    // Initialize gallery immediately - no permission blocking
+    // Only show placeholders if loading takes > 150ms (avoid flicker for cached photos)
+    console.log("[GalleryScreen] ⏱️ SET isInitialLoading = true")
+    setIsInitialLoading(true)
 
-      setHasMediaLibraryPermission(true)
-      console.log("[GalleryScreen] Media library permission granted")
+    console.log("[GalleryScreen] ⏱️ SET TIMEOUT for placeholders (150ms)")
+    const placeholderTimeout = setTimeout(() => {
+      console.log("[GalleryScreen] ⏱️ TIMEOUT FIRED - SET showLoadingPlaceholders = true")
+      setShowLoadingPlaceholders(true)
+    }, 150) // Delay showing placeholders by 150ms
 
-      // Continue with existing mount logic
-      loadDownloadedPhotos()
+    loadDownloadedPhotos({refreshAfterCurrent: false}).finally(() => {
+      const completeTime = Date.now()
+      console.log(
+        "[GalleryScreen] ⏱️ FINALLY BLOCK at",
+        completeTime,
+        "- elapsed since mount:",
+        completeTime - mountTime,
+        "ms",
+      )
+      console.log("[GalleryScreen] ⏱️ CLEARING timeout")
+      clearTimeout(placeholderTimeout)
+      console.log("[GalleryScreen] ⏱️ SET showLoadingPlaceholders = false")
+      setShowLoadingPlaceholders(false)
+      console.log("[GalleryScreen] ⏱️ SET isInitialLoading = false")
+      setIsInitialLoading(false)
+      console.log("[GalleryScreen] Initial gallery load complete")
+    })
 
-      // Only query glasses if we have glasses info (meaning glasses are connected) AND glasses have gallery capability
-      if (status.glasses_info?.model_name && hasGallery(status.glasses_info.model_name)) {
-        console.log(
-          "[GalleryScreen] Glasses connected with gallery capability - querying gallery status",
-          status.glasses_info,
-        )
-        transitionToState(GalleryState.QUERYING_GLASSES)
-        queryGlassesGalleryStatus()
-      } else {
-        console.log(
-          "[GalleryScreen] No glasses connected or glasses don't have gallery capability - showing local photos only",
-        )
-        transitionToState(GalleryState.NO_MEDIA_ON_GLASSES)
-      }
+    // Only query glasses if we have glasses info (meaning glasses are connected) AND glasses have gallery capability
+    if (glassesConnected && features?.hasCamera) {
+      console.log("[GalleryScreen] Glasses connected with gallery capability - querying gallery status")
+      void engine.gallery.refreshStatus()
     }
 
-    checkAndRequestPermission()
+    // Note: Sync service is initialized globally in GallerySyncEffect
   }, [])
+
+  // Reset gallery state when glasses disconnect
+  useEffect(() => {
+    if (!glassesConnected) {
+      console.log("[GalleryScreen] Glasses disconnected - clearing gallery state")
+      engine.gallery.clearGlassesGalleryStatus()
+    }
+  }, [glassesConnected])
 
   // Refresh downloaded photos when screen comes into focus
   useFocusEffect(
     useCallback(() => {
       console.log("[GalleryScreen] Screen focused - refreshing downloaded photos")
-      loadDownloadedPhotos()
+      loadDownloadedPhotos({refreshAfterCurrent: false})
     }, []),
   )
 
@@ -902,277 +866,237 @@ export function GalleryScreen() {
   useFocusEffect(
     useCallback(() => {
       const onBackPress = () => {
-        if (!selectedPhoto) return false
-        setSelectedPhoto(null)
-        return true
+        if (isSelectionMode) {
+          exitSelectionMode()
+          return true
+        }
+        // Handle modal viewer dismissal
+        if (selectedPhoto) {
+          setSelectedPhoto(null)
+          return true
+        }
+        return false
       }
 
-      BackHandler.addEventListener("hardwareBackPress", onBackPress)
-      return () => BackHandler.removeEventListener("hardwareBackPress", onBackPress)
-    }, [selectedPhoto]),
+      const subscription = BackHandler.addEventListener("hardwareBackPress", onBackPress)
+      return () => subscription.remove()
+    }, [selectedPhoto, isSelectionMode, exitSelectionMode]),
   )
 
-  // Listen for gallery status
-  useEffect(() => {
-    const handleGalleryStatus = (data: any) => {
-      console.log("[GalleryScreen] Received GLASSES_GALLERY_STATUS event:", data)
-
-      setGlassesGalleryStatus({
-        photos: data.photos || 0,
-        videos: data.videos || 0,
-        total: data.total || 0,
-        has_content: data.has_content || false,
-      })
-
-      if (!data.has_content) {
-        console.log("[GalleryScreen] No content on glasses")
-        setTotalServerCount(0)
-        transitionToState(GalleryState.NO_MEDIA_ON_GLASSES)
-        return
-      }
-
-      if (data.camera_busy) {
-        const busyMessage =
-          data.camera_busy === "stream"
-            ? "streaming"
-            : data.camera_busy === "video"
-              ? "recording video"
-              : "using the camera"
-        const itemText = data.total === 1 ? "item" : "items"
-
-        showAlert(
-          "Camera Busy",
-          `Cannot fetch ${data.total || 0} ${itemText} from glasses while ${busyMessage}. Please stop ${busyMessage} first to sync.`,
-          [{text: "OK"}],
-          {iconName: "camera", iconColor: "#FF9800"},
-        )
-
-        setTotalServerCount(0)
-        transitionToState(GalleryState.NO_MEDIA_ON_GLASSES)
-        return
-      }
-
-      const phoneConnectedToHotspot = networkStatus.phoneSSID && hotspotSsid && networkStatus.phoneSSID === hotspotSsid
-
-      if (phoneConnectedToHotspot) {
-        console.log("[GalleryScreen] Already connected to hotspot")
-        transitionToState(GalleryState.CONNECTED_LOADING)
-        loadInitialPhotos(hotspotGatewayIp)
-        return
-      }
-
-      // Handle different gallery states - transition to MEDIA_AVAILABLE unless already connecting/syncing
-      const canTransitionToMediaAvailable = ![
-        GalleryState.REQUESTING_HOTSPOT,
-        GalleryState.WAITING_FOR_WIFI_PROMPT,
-        GalleryState.CONNECTING_TO_HOTSPOT,
-        GalleryState.CONNECTED_LOADING,
-        GalleryState.READY_TO_SYNC,
-        GalleryState.SYNCING,
-      ].includes(galleryState)
-
-      if (canTransitionToMediaAvailable) {
-        if (galleryState === GalleryState.QUERYING_GLASSES) {
-          console.log("21 [GalleryScreen] Media available, requesting hotspot")
-        } else {
-          console.log("[GalleryScreen] 📸 Gallery status update (state: " + galleryState + "), showing sync option")
-        }
-        transitionToState(GalleryState.MEDIA_AVAILABLE)
-      }
-    }
-
-    GlobalEventEmitter.addListener("GLASSES_GALLERY_STATUS", handleGalleryStatus)
-    return () => {
-      GlobalEventEmitter.removeListener("GLASSES_GALLERY_STATUS", handleGalleryStatus)
-    }
-  }, [galleryState, networkStatus.phoneSSID, hotspotSsid])
-
-  // MEDIA_AVAILABLE state shows the sync button - user can manually tap to initiate connection
-  // No auto-request behavior needed
-
-  // Listen for hotspot ready
-  useEffect(() => {
-    const handleHotspotStatusChange = (eventData: any) => {
-      console.log("[GalleryScreen] Received GLASSES_HOTSPOT_STATUS_CHANGE event:", eventData)
-
-      if (!eventData.enabled || !eventData.ssid || !eventData.password || !galleryOpenedHotspotRef.current) {
-        return
-      }
-
-      console.log("[GalleryScreen] Hotspot enabled, attempting to connect...")
-      connectToHotspot(eventData.ssid, eventData.password, eventData.local_ip)
-    }
-
-    GlobalEventEmitter.addListener("GLASSES_HOTSPOT_STATUS_CHANGE", handleHotspotStatusChange)
-    return () => {
-      GlobalEventEmitter.removeListener("GLASSES_HOTSPOT_STATUS_CHANGE", handleHotspotStatusChange)
-    }
-  }, [])
-
-  // Monitor phone SSID
-  useEffect(() => {
-    const phoneSSID = networkStatus.phoneSSID
-
-    if (!phoneSSID || !hotspotSsid || phoneSSID !== hotspotSsid || !hotspotGatewayIp) return
-
-    console.log("[GalleryScreen] Phone connected to glasses hotspot!")
-    transitionToState(GalleryState.CONNECTED_LOADING)
-    asgCameraApi.setServer(hotspotGatewayIp, 8089)
-
-    setTimeout(() => {
-      console.log("[GalleryScreen] Loading photos via hotspot...")
-      loadInitialPhotos(hotspotGatewayIp)
-    }, 500)
-  }, [networkStatus.phoneSSID, hotspotSsid, hotspotGatewayIp])
-
-  // Auto-trigger sync
-  useEffect(() => {
-    if (galleryState !== GalleryState.READY_TO_SYNC || totalServerCount === 0 || syncTriggeredRef.current) {
-      return
-    }
-
-    console.log("[GalleryScreen] Ready to sync, auto-starting...")
-    syncTriggeredRef.current = true
-    setTimeout(() => {
-      handleSync().finally(() => {
-        syncTriggeredRef.current = false
-      })
-    }, 500)
-  }, [galleryState, totalServerCount])
-
-  // Note: Hotspot cleanup after sync is now handled directly in syncAllPhotos()
-  // instead of using useEffect to watch for SYNC_COMPLETE state, which was unreliable
-  // due to immediate state transitions
-
-  // Cleanup on unmount
-  useEffect(() => {
-    return () => {
-      if (!galleryOpenedHotspot) return
-
-      console.log("[GalleryScreen] Gallery unmounting - closing hotspot")
-      bridge
-        .sendCommand("set_hotspot_state", {enabled: false})
-        .then(() => console.log("[GalleryScreen] Closed hotspot on exit"))
-        .catch(error => console.error("[GalleryScreen] Failed to close hotspot on exit:", error))
-    }
-  }, [galleryOpenedHotspot])
-
-  // Combine photos with placeholders
+  // Combine syncing photos with downloaded photos
   const allPhotos = useMemo(() => {
+    console.log("[GalleryScreen] 🖼️ Computing allPhotos display list...")
+    console.log(`[GalleryScreen] 📊 Input state:`)
+    console.log(`[GalleryScreen]   - syncQueue.length: ${syncQueue.length}`)
+    console.log(`[GalleryScreen]   - downloadedPhotos.length: ${downloadedPhotos.length}`)
+    console.log(`[GalleryScreen]   - syncState: ${syncState}`)
+
     const items: GalleryItem[] = []
 
-    // Server photos
-    for (let i = 0; i < totalServerCount; i++) {
-      const photo = loadedServerPhotos.get(i)
-      items.push({
-        id: `server-${i}`,
-        type: photo ? "server" : "placeholder",
-        index: i,
-        photo,
-        isOnServer: true,
+    // Show photos from the sync queue in chronological order (newest first for UX)
+    // Files download in chronological order (oldest first), but we re-sort for display
+    // Keep showing queue even when state transitions to idle after sync
+    if (syncQueue.length > 0) {
+      console.log(`[GalleryScreen] 📋 syncQueue contains:`)
+      syncQueue.forEach((photo, idx) => {
+        console.log(`[GalleryScreen]   ${idx + 1}. ${photo.name} (filePath: ${photo.filePath ? "✅" : "❌"})`)
       })
+
+      const sortedQueue = [...syncQueue].sort((a, b) => {
+        const aTime = typeof a.modified === "string" ? new Date(a.modified).getTime() : a.modified || 0
+        const bTime = typeof b.modified === "string" ? new Date(b.modified).getTime() : b.modified || 0
+        return bTime - aTime // Newest first
+      })
+
+      sortedQueue.forEach((photo, i) => {
+        items.push({
+          id: `sync-${photo.name}`,
+          type: "server",
+          index: i,
+          photo,
+          // File is only on server if it hasn't been downloaded yet (no filePath)
+          isOnServer: !photo.filePath,
+        })
+      })
+      // console.log(`[GalleryScreen] ➕ Added ${sortedQueue.length} items from syncQueue`)
     }
 
-    // Downloaded-only photos
-    const serverPhotoNames = new Set<string>()
-    loadedServerPhotos.forEach(photo => serverPhotoNames.add(photo.name))
+    // Downloaded photos (exclude any that are in the sync queue or are AVIF artifacts)
+    const syncQueueNames = new Set(syncQueue.map((p) => p.name))
+    // console.log(
+    //   `[GalleryScreen] 🚫 Will exclude these names from downloadedPhotos: ${Array.from(syncQueueNames).join(", ")}`,
+    // )
+
+    const isAvifArtifact = (name: string) => {
+      // Filter out AVIF transfer artifacts by pattern
+      return (
+        name.match(/^I\d+$/) || // "I" + digits
+        name.match(/^ble_\d+$/) || // "ble_" + digits
+        name.match(/^\d+$/) || // Pure digits
+        name.endsWith(".avif") ||
+        name.endsWith(".avifs")
+      )
+    }
+
+    // console.log(`[GalleryScreen] 📥 Processing downloadedPhotos:`)
+    // const filteredBeforeAvif = downloadedPhotos.filter(p => !syncQueueNames.has(p.name))
+    // console.log(`[GalleryScreen]   - After removing syncQueue duplicates: ${filteredBeforeAvif.length}`)
+    // filteredBeforeAvif.forEach((photo, idx) => {
+    //   const isAvif = isAvifArtifact(photo.name)
+    //   console.log(`[GalleryScreen]     ${idx + 1}. ${photo.name}${isAvif ? " (AVIF - will be filtered)" : ""}`)
+    // })
 
     const downloadedOnly = downloadedPhotos
-      .filter(p => !serverPhotoNames.has(p.name))
+      .filter((p) => !syncQueueNames.has(p.name) && !isAvifArtifact(p.name))
       .sort((a, b) => {
         const aTime = typeof a.modified === "string" ? new Date(a.modified).getTime() : a.modified
         const bTime = typeof b.modified === "string" ? new Date(b.modified).getTime() : b.modified
         return bTime - aTime
       })
 
+    // console.log(`[GalleryScreen]   - After AVIF filtering: ${downloadedOnly.length}`)
+
     downloadedOnly.forEach((photo, i) => {
       items.push({
         id: `local-${photo.name}`,
         type: "local",
-        index: totalServerCount + i,
+        index: (syncState === "syncing" ? syncQueue.length : 0) + i,
         photo,
         isOnServer: false,
       })
     })
+    // console.log(`[GalleryScreen] ➕ Added ${downloadedOnly.length} items from downloadedPhotos`)
+
+    // console.log(`[GalleryScreen] ✅ Final allPhotos list: ${items.length} items`)
+    // items.forEach((item, idx) => {
+    //   console.log(`[GalleryScreen]   ${idx + 1}. ${item.photo?.name} (type: ${item.type})`)
+    // })
 
     return items
-  }, [totalServerCount, loadedServerPhotos, downloadedPhotos])
+  }, [syncState, syncQueue, downloadedPhotos])
+  galleryPhotosRef.current = allPhotos
 
-  // Viewability tracking
-  const onViewableItemsChanged = useRef(({viewableItems}: {viewableItems: ViewToken[]}) => {
-    const placeholderIndices = viewableItems
-      .filter(item => item.item?.type === "placeholder")
-      .map(item => item.item.index)
+  // Create placeholder items during initial load (only if loading is taking a while)
+  const placeholderItems = useMemo(() => {
+    // Don't show placeholders if we already have photos from syncQueue
+    if (!showLoadingPlaceholders || loadingPhotoCount === 0 || allPhotos.length > 0) return []
 
-    if (placeholderIndices.length === 0) return
+    // Create placeholder items matching expected photo count
+    return Array.from({length: loadingPhotoCount}, (_, i) => ({
+      id: `placeholder-${i}`,
+      type: "placeholder" as const,
+      index: i,
+      photo: undefined,
+      isOnServer: false,
+    }))
+  }, [showLoadingPlaceholders, loadingPhotoCount, allPhotos.length])
 
-    const minIndex = Math.max(0, Math.min(...placeholderIndices) - 5)
-    const maxIndex = Math.min(totalServerCount - 1, Math.max(...placeholderIndices) + 5)
+  // Use placeholders during initial load, otherwise use real photos
+  // Only show placeholders if allPhotos is truly empty (no syncQueue photos)
+  const displayItems =
+    showLoadingPlaceholders && placeholderItems.length > 0 && allPhotos.length === 0 ? placeholderItems : allPhotos
 
-    const indicesToLoad = []
-    for (let i = minIndex; i <= maxIndex; i++) {
-      indicesToLoad.push(i)
+  // DEBUG: Log what we're displaying
+  useEffect(() => {
+    console.log("[GalleryScreen] 🎨 RENDER displayItems:", {
+      showLoadingPlaceholders,
+      placeholderItemsCount: placeholderItems.length,
+      allPhotosCount: allPhotos.length,
+      displayItemsCount: displayItems.length,
+      usingPlaceholders: showLoadingPlaceholders && placeholderItems.length > 0,
+    })
+  }, [displayItems.length, showLoadingPlaceholders, placeholderItems.length, allPhotos.length])
+
+  // Animate transition from placeholders to photos
+  const wasShowingPlaceholders = useRef(false)
+  useEffect(() => {
+    const isShowingPlaceholders = showLoadingPlaceholders && placeholderItems.length > 0
+
+    // Detect transition from placeholders to real photos
+    if (wasShowingPlaceholders.current && !isShowingPlaceholders && allPhotos.length > 0) {
+      console.log("[GalleryScreen] 🎬 Animating fade-in from placeholders to photos")
+      // Start from 0 opacity
+      fadeAnim.setValue(0)
+      // Fade in over 300ms
+      Animated.timing(fadeAnim, {
+        toValue: 1,
+        duration: 300,
+        useNativeDriver: true,
+      }).start()
     }
 
-    loadPhotosForIndices(indicesToLoad)
-  }).current
+    wasShowingPlaceholders.current = isShowingPlaceholders
+  }, [showLoadingPlaceholders, placeholderItems.length, allPhotos.length, fadeAnim])
 
-  const viewabilityConfig = useRef({
-    itemVisiblePercentThreshold: 10,
-    minimumViewTime: 100,
-  }).current
+  // Viewability tracking - DISABLED for performance
+  // onViewableItemsChanged callbacks block touch input when scroll stops (~0.5s delay)
+  // FlatList calculates viewable items even if callback is empty, blocking main thread
+  // We don't need this for current functionality, so commenting out entirely
+  //
+  // const onViewableItemsChanged = useRef(({viewableItems: _viewableItems}: {viewableItems: ViewToken[]}) => {
+  //   // Could be used for lazy loading thumbnails in the future
+  // }).current
+  //
+  // const viewabilityConfig = useRef({
+  //   itemVisiblePercentThreshold: 10,
+  //   minimumViewTime: 100,
+  // }).current
+
+  // NOTE: getItemLayout is intentionally REMOVED for multi-column grids
+  // While it provides performance benefits, it causes critical scroll bugs at edges:
+  // - Scroll gets stuck at bottom when trying to scroll back up
+  // - Last row calculation errors when row isn't fully filled
+  // - React Native's FlatList has known issues with getItemLayout + numColumns > 1
+  //
+  // Without getItemLayout, FlatList measures items dynamically, which is:
+  // - Slightly slower initial render
+  // - But MUCH more reliable for edge scrolling
+  // - Handles partial last rows correctly
+  // - No scroll position miscalculations
+  //
+  // The performance trade-off is acceptable for correct scrolling behavior.
 
   // UI state
-  const isLoadingServerPhotos = [
-    GalleryState.CONNECTED_LOADING,
-    GalleryState.INITIALIZING,
-    GalleryState.QUERYING_GLASSES,
-  ].includes(galleryState)
-
-  const error = galleryState === GalleryState.ERROR ? errorMessage : null
-  const serverPhotosToSync = totalServerCount
+  const isLoading =
+    syncState === "connecting_wifi" ||
+    syncState === "requesting_hotspot" ||
+    syncState === "preparing" ||
+    isInitialLoading
+  const isSyncing = syncState === "syncing"
 
   const shouldShowSyncButton =
-    [
-      GalleryState.MEDIA_AVAILABLE,
-      GalleryState.CONNECTED_LOADING,
-      GalleryState.USER_CANCELLED_WIFI,
-      GalleryState.WAITING_FOR_WIFI_PROMPT,
-      GalleryState.CONNECTING_TO_HOTSPOT,
-      GalleryState.REQUESTING_HOTSPOT,
-      GalleryState.SYNCING,
-      GalleryState.SYNC_COMPLETE,
-      GalleryState.ERROR,
-    ].includes(galleryState) ||
-    (galleryState === GalleryState.READY_TO_SYNC && serverPhotosToSync > 0)
+    glassesGalleryStatus.hasContent ||
+    galleryStatus.isSyncing ||
+    syncState === "complete" ||
+    syncState === "error"
 
   const renderStatusBar = () => {
     if (!shouldShowSyncButton) return null
 
     const statusContent = () => {
-      console.log("[GalleryScreen] Rendering status content for state:", galleryState)
-      switch (galleryState) {
-        case GalleryState.MEDIA_AVAILABLE:
+      switch (syncState) {
+        case "idle":
+          if (!glassesGalleryStatus.hasContent) return null
           return (
             <View>
               <View style={themed($syncButtonRow)}>
-                <MaterialCommunityIcons
+                <Icon
                   name="download-circle-outline"
                   size={20}
                   color={theme.colors.text}
-                  style={{marginRight: spacing.xs}}
+                  style={{marginRight: spacing.s2}}
                 />
                 <Text style={themed($syncButtonText)}>
-                  Sync {glassesGalleryStatus?.total || 0}{" "}
-                  {(glassesGalleryStatus?.photos || 0) > 0 && (glassesGalleryStatus?.videos || 0) > 0
-                    ? (glassesGalleryStatus?.total || 0) === 1
+                  Sync {glassesGalleryStatus.total}{" "}
+                  {glassesGalleryStatus.photos > 0 && glassesGalleryStatus.videos > 0
+                    ? glassesGalleryStatus.total === 1
                       ? "item"
                       : "items"
-                    : (glassesGalleryStatus?.photos || 0) > 0
-                      ? (glassesGalleryStatus?.photos || 0) === 1
+                    : glassesGalleryStatus.photos > 0
+                      ? glassesGalleryStatus.photos === 1
                         ? "photo"
                         : "photos"
-                      : (glassesGalleryStatus?.videos || 0) === 1
+                      : glassesGalleryStatus.videos === 1
                         ? "video"
                         : "videos"}
                 </Text>
@@ -1180,95 +1104,64 @@ export function GalleryScreen() {
             </View>
           )
 
-        case GalleryState.REQUESTING_HOTSPOT:
+        case "requesting_hotspot":
           return (
             <View style={themed($syncButtonRow)}>
-              <ActivityIndicator size="small" color={theme.colors.text} style={{marginRight: spacing.xs}} />
-              <Text style={themed($syncButtonText)}>Starting hotspot...</Text>
+              <ActivityIndicator size="small" color={theme.colors.foreground} style={{marginRight: spacing.s2}} />
+              <Text style={themed($syncButtonText)}>Starting connection...</Text>
             </View>
           )
 
-        case GalleryState.WAITING_FOR_WIFI_PROMPT:
+        case "connecting_wifi":
           return (
             <View style={themed($syncButtonRow)}>
-              <ActivityIndicator size="small" color={theme.colors.text} style={{marginRight: spacing.xs}} />
-              <Text style={themed($syncButtonText)}>Waiting for connection...</Text>
+              <ActivityIndicator size="small" color={theme.colors.foreground} style={{marginRight: spacing.s2}} />
+              <Text style={themed($syncButtonText)}>Connecting...</Text>
             </View>
           )
 
-        case GalleryState.CONNECTING_TO_HOTSPOT:
-          return (
-            <View style={themed($syncButtonRow)}>
-              <ActivityIndicator size="small" color={theme.colors.text} style={{marginRight: spacing.xs}} />
-              <Text style={themed($syncButtonText)}>Connecting to hotspot...</Text>
-            </View>
-          )
-
-        case GalleryState.CONNECTED_LOADING:
-          return (
-            <View style={themed($syncButtonRow)}>
-              <ActivityIndicator size="small" color={theme.colors.text} style={{marginRight: spacing.xs}} />
-              <Text style={themed($syncButtonText)}>Loading photos...</Text>
-            </View>
-          )
-
-        case GalleryState.USER_CANCELLED_WIFI:
-          // if (!hotspotSsid || !glassesGalleryStatus?.has_content) return null
-          return (
-            <View>
-              <View style={themed($syncButtonRow)}>
-                <MaterialCommunityIcons
-                  name="wifi-alert"
-                  size={20}
-                  color={theme.colors.text}
-                  style={{marginRight: spacing.xs}}
-                />
-                <Text style={themed($syncButtonText)}>
-                  Sync {glassesGalleryStatus?.total || 0}{" "}
-                  {(glassesGalleryStatus?.photos || 0) > 0 && (glassesGalleryStatus?.videos || 0) > 0
-                    ? (glassesGalleryStatus?.total || 0) === 1
-                      ? "item"
-                      : "items"
-                    : (glassesGalleryStatus?.photos || 0) > 0
-                      ? (glassesGalleryStatus?.photos || 0) === 1
-                        ? "photo"
-                        : "photos"
-                      : (glassesGalleryStatus?.videos || 0) === 1
-                        ? "video"
-                        : "videos"}
-                </Text>
-              </View>
-            </View>
-          )
-
-        case GalleryState.READY_TO_SYNC:
-          if (serverPhotosToSync === 0) return null
-          return (
-            <View style={themed($syncButtonRow)}>
-              <Text style={themed($syncButtonText)}>Syncing {serverPhotosToSync} items...</Text>
-            </View>
-          )
-
-        case GalleryState.SYNCING:
-          if (!syncProgress) {
+        case "preparing":
+        case "syncing":
+          if (syncState === "preparing" || totalFiles === 0) {
             return (
               <View style={themed($syncButtonRow)}>
-                <ActivityIndicator size="small" color={theme.colors.text} style={{marginRight: spacing.xs}} />
-                <Text style={themed($syncButtonText)}>Syncing {serverPhotosToSync} items...</Text>
+                <ActivityIndicator size="small" color={theme.colors.foreground} style={{marginRight: spacing.s2}} />
+                <Text style={themed($syncButtonText)} tx="glasses:preparingGallerySync" />
               </View>
+            )
+          }
+          // Show processing status when all downloads are done but processing is still running
+          if (completedFiles >= totalFiles && processingFiles.size > 0) {
+            const totalToProcess = processedFiles + processingFiles.size
+            return (
+              <>
+                <Text style={themed($syncButtonText)}>
+                  Processing {processedFiles + 1} of {totalToProcess} items
+                </Text>
+                <View style={themed($syncButtonProgressBar)}>
+                  <View
+                    style={[
+                      themed($syncButtonProgressFill),
+                      {
+                        width: `${Math.round((processedFiles / totalToProcess) * 100)}%`,
+                      },
+                    ]}
+                  />
+                </View>
+              </>
             )
           }
           return (
             <>
               <Text style={themed($syncButtonText)}>
-                Syncing {syncProgress.current} of {syncProgress.total} items
+                Syncing {Math.min(completedFiles + 1, totalFiles)} of {totalFiles} items
               </Text>
               <View style={themed($syncButtonProgressBar)}>
                 <View
                   style={[
                     themed($syncButtonProgressFill),
                     {
-                      width: `${Math.round((syncProgress.current / syncProgress.total) * 100)}%`,
+                      width: `${Math.round(((completedFiles + currentFileProgress / 100) / totalFiles) * 100)}%`,
                     },
                   ]}
                 />
@@ -1276,17 +1169,28 @@ export function GalleryScreen() {
             </>
           )
 
-        case GalleryState.SYNC_COMPLETE:
+        case "complete":
+          // Show validating status for newly downloaded photos
+          if (isValidating && validatingCount > 0) {
+            return (
+              <View style={themed($syncButtonRow)}>
+                <ActivityIndicator size="small" color={theme.colors.foreground} style={{marginRight: spacing.s2}} />
+                <Text style={themed($syncButtonText)}>
+                  Validating {validatingCount} {validatingCount === 1 ? "picture" : "pictures"}...
+                </Text>
+              </View>
+            )
+          }
           return (
             <View style={themed($syncButtonRow)}>
               <Text style={themed($syncButtonText)}>Sync complete!</Text>
             </View>
           )
 
-        case GalleryState.ERROR:
+        case "error":
           return (
             <View style={themed($syncButtonRow)}>
-              <Text style={themed($syncButtonText)}>{errorMessage || "An error occurred"}</Text>
+              <Text style={themed($syncButtonText)}>Sync failed - tap to retry</Text>
             </View>
           )
 
@@ -1295,13 +1199,12 @@ export function GalleryScreen() {
       }
     }
 
-    const isTappable =
-      galleryState === GalleryState.MEDIA_AVAILABLE || galleryState === GalleryState.USER_CANCELLED_WIFI
+    const isTappable = syncState === "idle" || syncState === "error"
 
     return (
       <TouchableOpacity
-        style={[themed($syncButtonFixed)]}
-        onPress={isTappable ? retryHotspotConnection : undefined}
+        style={[themed($syncButtonFixed), {bottom: insets.bottom + spacing.s12}]}
+        onPress={isTappable ? handleSyncPress : undefined}
         activeOpacity={isTappable ? 0.8 : 1}
         disabled={!isTappable}>
         <View style={themed($syncButtonContent)}>{statusContent()}</View>
@@ -1309,203 +1212,269 @@ export function GalleryScreen() {
     )
   }
 
-  const renderPhotoItem = ({item}: {item: GalleryItem}) => {
-    if (!item.photo) {
+  // Memoize renderPhotoItem so recycled cells only update when their UI state changes.
+  // CRITICAL: Without useCallback, this function is recreated on every render,
+  // causing the virtualized grid to lose scroll momentum.
+  const renderPhotoItem = useCallback(
+    ({item}: {item: GalleryItem}) => {
+      if (!item.photo) {
+        return (
+          <View style={[themed($photoItem), {width: itemWidth}]}>
+            <ShimmerPlaceholder
+              shimmerColors={[theme.colors.border, theme.colors.background, theme.colors.border]}
+              shimmerStyle={{
+                width: itemWidth,
+                height: itemWidth, // Square aspect ratio like Google/Apple Photos
+                borderRadius: 0,
+              }}
+              duration={1500}
+            />
+          </View>
+        )
+      }
+
+      const itemSyncState = photoSyncStates.get(item.photo.name)
+      const isDownloading =
+        itemSyncState && (itemSyncState.status === "downloading" || itemSyncState.status === "pending")
+      // Don't include "completed" - those are accessible and should allow interaction
+      const isSelected = selectedPhotos.has(item.photo.name)
+
       return (
-        <View style={[themed($photoItem), {width: itemWidth}]}>
-          <ShimmerPlaceholder
-            shimmerColors={[theme.colors.border, theme.colors.background, theme.colors.border]}
-            shimmerStyle={{
-              width: itemWidth,
-              height: itemWidth, // Square aspect ratio like Google/Apple Photos
-              borderRadius: 0,
-            }}
-            duration={1500}
-          />
-        </View>
-      )
-    }
-
-    const syncState = photoSyncStates.get(item.photo.name)
-    const isDownloading =
-      syncState &&
-      (syncState.status === "downloading" || syncState.status === "pending" || syncState.status === "completed")
-
-    return (
-      <TouchableOpacity
-        style={[themed($photoItem), {width: itemWidth}, isDownloading && themed($photoItemDisabled)]}
-        onPress={() => handlePhotoPress(item)}
-        onLongPress={() => {
-          if (item.photo) {
-            if (item.isOnServer) {
-              handleDeletePhoto(item.photo)
-            } else {
-              handleDeleteDownloadedPhoto(item.photo)
+        <Pressable
+          style={[themed($photoItem), {width: itemWidth}, isDownloading && themed($photoItemDisabled)]}
+          onPress={() => handlePhotoPress(item)}
+          onLongPress={() => {
+            if (item.photo && !isDownloading) {
+              enterSelectionMode(item.photo.name)
             }
-          }
-        }}
-        disabled={isDownloading}
-        activeOpacity={isDownloading ? 1 : 0.8}>
-        <View style={{position: "relative"}}>
-          <PhotoImage photo={item.photo} style={{...themed($photoImage), width: itemWidth, height: itemWidth}} />
-          {isDownloading && <View style={themed($photoDimmingOverlay)} />}
-        </View>
-        {item.isOnServer && (
-          <View style={themed($serverBadge)}>
-            <MaterialCommunityIcons name="glasses" size={14} color="white" />
+          }}
+          disabled={isDownloading}>
+          <View style={{position: "relative"}}>
+            <PhotoImage photo={item.photo} style={{...themed($photoImage), width: itemWidth, height: itemWidth}} />
+            {isDownloading && <View style={themed($photoDimmingOverlay)} />}
           </View>
-        )}
-        {item.photo.is_video && (
-          <View style={themed($videoIndicator)}>
-            <MaterialCommunityIcons name="video" size={14} color="white" />
-          </View>
-        )}
-        {(() => {
-          const syncState = photoSyncStates.get(item.photo.name)
-          if (syncState) {
-            console.log(`[GalleryScreen] Rendering progress for ${item.photo.name}:`, syncState)
-          }
-          if (
-            syncState &&
-            (syncState.status === "pending" ||
-              syncState.status === "downloading" ||
-              syncState.status === "failed" ||
-              syncState.status === "completed")
-          ) {
-            const isFailed = syncState.status === "failed"
-            const isCompleted = syncState.status === "completed"
-
-            return (
-              <View style={themed($progressRingOverlay)}>
-                <ProgressRing
-                  progress={Math.max(0, Math.min(100, syncState.progress || 0))}
-                  size={50}
-                  strokeWidth={4}
-                  showPercentage={!isFailed && !isCompleted}
-                  progressColor={isFailed ? theme.colors.error : isCompleted ? theme.colors.tint : theme.colors.tint}
-                />
-                {isFailed && (
-                  <View
-                    style={{
-                      position: "absolute",
-                      justifyContent: "center",
-                      alignItems: "center",
-                      width: 50,
-                      height: 50,
-                    }}>
-                    <MaterialCommunityIcons name="alert-circle" size={20} color={theme.colors.error} />
-                  </View>
-                )}
-                {isCompleted && (
-                  <View
-                    style={{
-                      position: "absolute",
-                      justifyContent: "center",
-                      alignItems: "center",
-                      width: 50,
-                      height: 50,
-                    }}>
-                    <MaterialCommunityIcons name="check-circle" size={20} color={theme.colors.tint} />
-                  </View>
-                )}
+          {item.isOnServer && !isSelectionMode && (
+            <View style={themed($serverBadge)}>
+              <Icon name="glasses" size={14} color="white" />
+            </View>
+          )}
+          {item.photo.is_video && !isSelectionMode && (
+            <View style={themed($videoIndicator)}>
+              {item.photo.duration ? (
+                <Text style={$videoDurationText}>{formatDuration(item.photo.duration)}</Text>
+              ) : (
+                <Icon name="video" size={14} color="white" />
+              )}
+            </View>
+          )}
+          {isSelectionMode &&
+            (isSelected ? (
+              <View style={themed($selectionCheckbox)}>
+                <Icon name={"check"} size={24} color={"white"} />
               </View>
-            )
-          }
-          return null
-        })()}
-      </TouchableOpacity>
-    )
-  }
+            ) : (
+              <View style={themed($unselectedCheckbox)}>
+                <Icon name={"checkbox-blank-circle-outline"} size={24} color={"white"} />
+              </View>
+            ))}
+          {(() => {
+            const syncStateForItem = photoSyncStates.get(item.photo.name)
+            if (!syncStateForItem) return null
 
-  // Show permission loading state
-  if (isRequestingPermission || !hasMediaLibraryPermission) {
-    return (
-      <>
-        <Header title="Glasses Gallery" leftIcon="caretLeft" onLeftPress={() => goBack()} />
-        <View style={themed($screenContainer)}>
-          <View style={themed($permissionContainer)}>
-            <ActivityIndicator size="large" color={theme.colors.tint} />
-            <Text style={themed($permissionText)}>
-              {isRequestingPermission ? "Requesting photo library permission..." : "Loading gallery..."}
-            </Text>
-          </View>
-        </View>
-      </>
-    )
-  }
+            if (syncStateForItem.status === "processing") {
+              return (
+                <View style={themed($progressRingOverlay)}>
+                  <View
+                    style={{
+                      justifyContent: "center",
+                      alignItems: "center",
+                      width: 50,
+                      height: 50,
+                      backgroundColor: "rgba(0,0,0,0.4)",
+                      borderRadius: 25,
+                    }}>
+                    <Icon name="sparkles" size={24} color={theme.colors.primary} />
+                  </View>
+                </View>
+              )
+            }
+
+            if (
+              syncStateForItem.status === "pending" ||
+              syncStateForItem.status === "downloading" ||
+              syncStateForItem.status === "failed"
+            ) {
+              const isFailed = syncStateForItem.status === "failed"
+
+              return (
+                <View style={themed($progressRingOverlay)}>
+                  <ProgressRing
+                    progress={Math.max(0, Math.min(100, syncStateForItem.progress || 0))}
+                    size={50}
+                    strokeWidth={4}
+                    progressColor={isFailed ? theme.colors.error : theme.colors.primary}
+                  />
+                  {isFailed && (
+                    <View
+                      style={{
+                        position: "absolute",
+                        justifyContent: "center",
+                        alignItems: "center",
+                        width: 50,
+                        height: 50,
+                      }}>
+                      <Icon name="alert-circle" size={20} color={theme.colors.error} />
+                    </View>
+                  )}
+                </View>
+              )
+            }
+            return null
+          })()}
+        </Pressable>
+      )
+    },
+    [
+      itemWidth,
+      theme.colors,
+      photoSyncStates,
+      selectedPhotos,
+      isSelectionMode,
+      themed,
+      handlePhotoPress,
+      enterSelectionMode,
+    ],
+  )
 
   return (
     <>
       <Header
-        title="Glasses Gallery"
-        leftIcon="caretLeft"
-        onLeftPress={() => goBack()}
-        RightActionComponent={
-          <TouchableOpacity onPress={() => push("/asg/gallery-settings")} style={themed($settingsButton)}>
-            <MaterialCommunityIcons name="cog" size={24} color={theme.colors.text} />
-          </TouchableOpacity>
+        title={isSelectionMode ? "" : "Glasses Gallery"}
+        safeAreaEdges={[]}
+        LeftActionComponent={
+          isSelectionMode ? (
+            <View style={{flexDirection: "row", alignItems: "center", gap: 16}}>
+              <TouchableOpacity onPress={() => exitSelectionMode()}>
+                <View style={themed($selectionHeader)}>
+                  <Icon name="x" size={20} color={theme.colors.text} />
+                  <Text style={themed($selectionCountText)}>{selectedPhotos.size}</Text>
+                </View>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={() => {
+                  if (selectedPhotos.size > 0) {
+                    handleDeleteSelectedPhotos()
+                  }
+                }}
+                disabled={selectedPhotos.size === 0}
+                hitSlop={{top: 8, bottom: 8, left: 8, right: 8}}>
+                <Icon name="trash" size={22} color={theme.colors.text} />
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={() => {
+                  if (selectedPhotos.size > 0) {
+                    handleShareSelectedPhotos()
+                  }
+                }}
+                disabled={selectedPhotos.size === 0}
+                hitSlop={{top: 8, bottom: 8, left: 8, right: 8}}>
+                <MaterialCommunityIcons name="share-variant" size={22} color={theme.colors.text} />
+              </TouchableOpacity>
+            </View>
+          ) : (
+            <TouchableOpacity
+              onPress={() => push("/asg/gallery-settings")}
+              style={themed($settingsButton)}
+              accessibilityRole="button"
+              accessibilityLabel={translate("glasses:gallerySettings")}>
+              <Icon name="settings" size={24} color={theme.colors.text} />
+            </TouchableOpacity>
+          )
         }
+        RightActionComponent={undefined}
       />
       <View style={themed($screenContainer)}>
         <View style={themed($galleryContainer)}>
           {(() => {
-            // DEBUG: Log empty gallery condition evaluation
-            const showEmpty = allPhotos.length === 0 && !isLoadingServerPhotos
-            // console.log(`[GalleryScreen] GALLERY STATE: ${galleryState}`)
-            // console.log(`[GalleryScreen] EMPTY GALLERY CHECK:`, {
-            //   hasError: !!error,
-            //   allPhotosLength: allPhotos.length,
-            //   isLoadingServerPhotos,
-            //   galleryState,
-            //   totalServerCount,
-            //   downloadedPhotosCount: downloadedPhotos.length,
-            //   showEmptyGallery: showEmpty && !error,
-            //   decision: error ? "SHOW_ERROR" : showEmpty ? "SHOW_EMPTY" : "SHOW_GALLERY",
-            // })
+            const showEmpty = allPhotos.length === 0 && !isLoading && !isSyncing
+            const showSpinner = isInitialLoading && !showLoadingPlaceholders && displayItems.length === 0
 
-            if (error) {
+            // Show spinner during initial load before placeholders appear
+            if (showSpinner) {
               return (
-                <View style={themed($errorContainer)}>
-                  <Text style={themed($errorText)}>{error}</Text>
+                <View style={themed($loadingSpinnerContainer)}>
+                  <ActivityIndicator size="large" color={theme.colors.foreground} />
+                  <Text style={themed($loadingSpinnerText)}>Loading gallery...</Text>
                 </View>
               )
-            } else if (showEmpty) {
+            }
+
+            if (showEmpty) {
               return (
                 <View style={themed($emptyContainer)}>
-                  <MaterialCommunityIcons
+                  <Icon
                     name="image-outline"
                     size={64}
                     color={theme.colors.textDim}
-                    style={{marginBottom: spacing.lg}}
+                    style={{marginBottom: spacing.s6}}
                   />
-                  <Text style={themed($emptyText)}>Gallery is empty</Text>
-                  <Text style={themed($emptySubtext)}>
-                    Take photos with your glasses or sync existing photos to see them here.
-                  </Text>
+                  <Text style={themed($emptyText)}>{translate("glasses:noPhotos")}</Text>
+                  <Text style={themed($emptySubtext)}>{translate("glasses:takePhotoWithButton")}</Text>
                 </View>
               )
             } else {
               return (
-                <FlatList
-                  data={allPhotos}
-                  numColumns={numColumns}
-                  key={numColumns}
-                  renderItem={renderPhotoItem}
-                  keyExtractor={item => item.id}
-                  contentContainerStyle={[
-                    themed($photoGridContent),
-                    {paddingBottom: shouldShowSyncButton ? 100 : spacing.lg},
-                  ]}
-                  columnWrapperStyle={numColumns > 1 ? themed($columnWrapper) : undefined}
-                  ItemSeparatorComponent={() => <View style={{height: ITEM_SPACING}} />}
-                  initialNumToRender={10}
-                  maxToRenderPerBatch={10}
-                  windowSize={10}
-                  removeClippedSubviews={true}
-                  updateCellsBatchingPeriod={50}
-                  onViewableItemsChanged={onViewableItemsChanged}
-                  viewabilityConfig={viewabilityConfig}
-                />
+                <Animated.View style={{flex: 1, opacity: fadeAnim}}>
+                  {isRTL ? (
+                    <FlatList
+                      data={displayItems}
+                      numColumns={numColumns}
+                      key={numColumns}
+                      renderItem={renderPhotoItem}
+                      keyExtractor={getGalleryItemKey}
+                      contentContainerStyle={[
+                        themed($photoGridContent),
+                        {
+                          paddingBottom: shouldShowSyncButton
+                            ? 100 + insets.bottom + spacing.s6
+                            : spacing.s6 + insets.bottom,
+                        },
+                      ]}
+                      initialNumToRender={12}
+                      maxToRenderPerBatch={12}
+                      windowSize={5}
+                      removeClippedSubviews={Platform.OS === "android"}
+                      scrollEventThrottle={16}
+                      bounces={false}
+                      overScrollMode="never"
+                      decelerationRate="fast"
+                    />
+                  ) : (
+                    <FlashList
+                      data={displayItems}
+                      numColumns={numColumns}
+                      key={numColumns}
+                      renderItem={renderPhotoItem}
+                      keyExtractor={getGalleryItemKey}
+                      getItemType={getGalleryItemType}
+                      drawDistance={itemWidth * 2}
+                      maxItemsInRecyclePool={numColumns * 4}
+                      maintainVisibleContentPosition={{disabled: true}}
+                      contentContainerStyle={[
+                        themed($photoGridContent),
+                        {
+                          paddingBottom: shouldShowSyncButton
+                            ? 100 + insets.bottom + spacing.s6
+                            : spacing.s6 + insets.bottom,
+                        },
+                      ]}
+                      scrollEventThrottle={16}
+                      bounces={false}
+                      overScrollMode="never"
+                      decelerationRate="fast"
+                    />
+                  )}
+                </Animated.View>
               )
             }
           })()}
@@ -1513,60 +1482,59 @@ export function GalleryScreen() {
 
         {renderStatusBar()}
 
-        <MediaViewer
-          visible={!!selectedPhoto}
-          photo={selectedPhoto}
-          onClose={() => setSelectedPhoto(null)}
-          onShare={() => selectedPhoto && handleSharePhoto(selectedPhoto)}
-        />
+        {/* Gallery viewer - direct open (no floating transition) */}
+        {selectedPhoto && viewerPhotos.length > 0 && (
+          <MediaViewer
+            visible
+            photo={selectedPhoto}
+            photos={viewerPhotos}
+            initialIndex={viewerInitialIndex}
+            onClose={handleCloseMediaViewer}
+            onShare={handleSharePhoto}
+          />
+        )}
       </View>
     </>
   )
 }
 
-// Styles remain the same
+// Styles
 const $screenContainer: ThemedStyle<ViewStyle> = ({spacing}) => ({
   flex: 1,
-  // backgroundColor: colors.background,
-  marginHorizontal: -spacing.lg,
+  marginHorizontal: -spacing.s6,
 })
 
-const $errorContainer: ThemedStyle<ViewStyle> = ({colors, spacing}) => ({
-  backgroundColor: colors.palette.angry100,
-  padding: spacing.sm,
-  borderRadius: spacing.xs,
-  margin: spacing.lg,
+const $photoGridContent: ThemedStyle<ViewStyle> = ({spacing}) => ({
+  // Cell margins provide the inner half of the edge padding and both column gutters.
+  paddingHorizontal: spacing.s3 - ITEM_SPACING / 2,
+  paddingTop: 0,
+})
+
+const $loadingSpinnerContainer: ThemedStyle<ViewStyle> = () => ({
+  flex: 1,
+  justifyContent: "center",
   alignItems: "center",
 })
 
-const $errorText: ThemedStyle<TextStyle> = ({colors, spacing}) => ({
-  fontSize: 14,
-  color: colors.palette.angry500,
-  textAlign: "center",
-  marginBottom: spacing.sm,
-})
-
-const $photoGridContent: ThemedStyle<ViewStyle> = () => ({
-  paddingHorizontal: 0, // No horizontal padding for edge-to-edge layout
-  paddingTop: 0, // No top padding for edge-to-edge layout
-})
-
-const $columnWrapper: ThemedStyle<ViewStyle> = () => ({
-  justifyContent: "flex-start",
-  gap: 2, // Minimal spacing between columns
+const $loadingSpinnerText: ThemedStyle<TextStyle> = ({colors, spacing}) => ({
+  fontSize: 16,
+  color: colors.textDim,
+  marginTop: spacing.s4,
 })
 
 const $emptyContainer: ThemedStyle<ViewStyle> = ({spacing}) => ({
   flex: 1,
-  justifyContent: "center",
+  justifyContent: "flex-start",
   alignItems: "center",
-  padding: spacing.xl,
+  padding: spacing.s8,
+  paddingTop: spacing.s12 * 2,
 })
 
 const $emptyText: ThemedStyle<TextStyle> = ({colors, spacing}) => ({
-  fontSize: 18,
+  fontSize: 20,
+  fontWeight: "600",
   color: colors.text,
-  marginBottom: spacing.xs,
+  marginBottom: spacing.s2,
 })
 
 const $emptySubtext: ThemedStyle<TextStyle> = ({colors, spacing}) => ({
@@ -1574,24 +1542,26 @@ const $emptySubtext: ThemedStyle<TextStyle> = ({colors, spacing}) => ({
   color: colors.textDim,
   textAlign: "center",
   lineHeight: 20,
-  paddingHorizontal: spacing.lg,
+  paddingHorizontal: spacing.s6,
 })
 
 const $photoItem: ThemedStyle<ViewStyle> = () => ({
-  borderRadius: 0, // No rounding like Google Photos / Apple Photos
+  borderRadius: 0,
   overflow: "hidden",
   backgroundColor: "rgba(0,0,0,0.05)",
+  marginHorizontal: ITEM_SPACING / 2,
+  marginBottom: ITEM_SPACING,
 })
 
 const $photoImage: ThemedStyle<ImageStyle> = () => ({
   width: "100%",
-  borderRadius: 0, // No rounding like Google Photos / Apple Photos
+  borderRadius: 0,
 })
 
 const $videoIndicator: ThemedStyle<ViewStyle> = ({spacing}) => ({
   position: "absolute",
-  top: spacing.xs,
-  left: spacing.xs,
+  top: spacing.s2,
+  left: spacing.s2,
   backgroundColor: "rgba(0,0,0,0.7)",
   borderRadius: 12,
   paddingHorizontal: 6,
@@ -1602,6 +1572,13 @@ const $videoIndicator: ThemedStyle<ViewStyle> = ({spacing}) => ({
   shadowRadius: 2,
   elevation: 3,
 })
+
+const $videoDurationText: TextStyle = {
+  color: "white",
+  fontSize: 11,
+  fontWeight: "600",
+  fontVariant: ["tabular-nums"],
+}
 
 const $progressRingOverlay: ThemedStyle<ViewStyle> = () => ({
   position: "absolute",
@@ -1620,16 +1597,16 @@ const $galleryContainer: ThemedStyle<ViewStyle> = () => ({
 
 const $syncButtonFixed: ThemedStyle<ViewStyle> = ({colors, spacing, isDark}) => ({
   position: "absolute",
-  bottom: spacing.xl,
-  left: spacing.lg,
-  right: spacing.lg,
-  backgroundColor: colors.background,
+  bottom: spacing.s8,
+  left: spacing.s6,
+  right: spacing.s6,
+  backgroundColor: colors.primary_foreground,
   color: colors.text,
-  borderRadius: spacing.md,
-  borderWidth: spacing.xxxs,
+  borderRadius: spacing.s4,
+  borderWidth: 1,
   borderColor: colors.border,
-  paddingVertical: spacing.md,
-  paddingHorizontal: spacing.lg,
+  paddingVertical: spacing.s6,
+  paddingHorizontal: spacing.s6,
   ...(isDark
     ? {}
     : {
@@ -1656,13 +1633,12 @@ const $syncButtonText: ThemedStyle<TextStyle> = ({colors}) => ({
   fontSize: 16,
   fontWeight: "600",
   color: colors.text,
-  // marginBottom: 2,
 })
 
 const $serverBadge: ThemedStyle<ViewStyle> = ({spacing}) => ({
   position: "absolute",
-  top: spacing.xs,
-  right: spacing.xs,
+  top: spacing.s2,
+  right: spacing.s2,
   backgroundColor: "rgba(0,0,0,0.7)",
   borderRadius: 12,
   paddingHorizontal: 6,
@@ -1676,28 +1652,18 @@ const $serverBadge: ThemedStyle<ViewStyle> = ({spacing}) => ({
   elevation: 3,
 })
 
-// const _$deleteAllButton: ThemedStyle<ViewStyle> = ({spacing}) => ({
-//   paddingHorizontal: spacing.sm,
-//   paddingVertical: spacing.xs,
-//   borderRadius: spacing.sm,
-//   justifyContent: "center",
-//   alignItems: "center",
-//   minWidth: 44,
-//   minHeight: 44,
-// })
-
 const $syncButtonProgressBar: ThemedStyle<ViewStyle> = ({colors, spacing}) => ({
   height: 6,
   backgroundColor: colors.border,
   borderRadius: 3,
   overflow: "hidden",
-  marginTop: spacing.xs,
+  marginTop: spacing.s2,
   width: "100%",
 })
 
 const $syncButtonProgressFill: ThemedStyle<ViewStyle> = ({colors}) => ({
   height: "100%",
-  backgroundColor: colors.palette.primary500,
+  backgroundColor: colors.primary,
   borderRadius: 2,
 })
 
@@ -1715,26 +1681,48 @@ const $photoItemDisabled: ThemedStyle<ViewStyle> = () => ({
   // Removed opacity to prevent greyed out appearance during sync
 })
 
-const $permissionContainer: ThemedStyle<ViewStyle> = ({spacing}) => ({
-  flex: 1,
-  justifyContent: "center",
-  alignItems: "center",
-  padding: spacing.xl,
-})
-
-const $permissionText: ThemedStyle<TextStyle> = ({colors, spacing}) => ({
-  fontSize: 16,
-  color: colors.textDim,
-  marginTop: spacing.md,
-  textAlign: "center",
-})
-
 const $settingsButton: ThemedStyle<ViewStyle> = ({spacing}) => ({
-  paddingHorizontal: spacing.sm,
-  paddingVertical: spacing.xs,
-  borderRadius: spacing.sm,
+  marginLeft: spacing.s2,
+  paddingHorizontal: spacing.s3,
+  paddingVertical: spacing.s2,
+  borderRadius: spacing.s3,
   justifyContent: "center",
   alignItems: "center",
   minWidth: 44,
   minHeight: 44,
+})
+
+const $selectionCheckbox: ThemedStyle<ViewStyle> = ({colors, spacing}) => ({
+  position: "absolute",
+  top: spacing.s1,
+  left: spacing.s1,
+  backgroundColor: colors.primary,
+  borderRadius: 20,
+  padding: 2,
+  elevation: 3,
+})
+
+const $unselectedCheckbox: ThemedStyle<ViewStyle> = ({spacing}) => ({
+  position: "absolute",
+  top: spacing.s1,
+  left: spacing.s1,
+  backgroundColor: "rgba(0, 0, 0, 0.3)",
+  borderRadius: 20,
+  padding: 2,
+})
+
+const $selectionHeader: ThemedStyle<ViewStyle> = ({colors}) => ({
+  flexDirection: "row",
+  alignItems: "center",
+  backgroundColor: colors.primary_foreground,
+  padding: 8,
+  borderRadius: 32,
+  gap: 6,
+})
+
+const $selectionCountText: ThemedStyle<TextStyle> = ({colors}) => ({
+  color: colors.text,
+  fontSize: 16,
+  lineHeight: 24,
+  fontWeight: "600",
 })

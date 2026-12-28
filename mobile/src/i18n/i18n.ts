@@ -1,23 +1,22 @@
 import * as Localization from "expo-localization"
-import {I18nManager} from "react-native"
 import i18n from "i18next"
 import {initReactI18next} from "react-i18next"
+import {I18nManager} from "react-native"
 import "intl-pluralrules"
 
 // if English isn't your default language, move Translations to the appropriate language file.
-import en, {Translations} from "./en"
 import ar from "./ar"
-import ko from "./ko"
+import en, {Translations} from "./en"
 import es from "./es"
 import fr from "./fr"
-import ja from "./ja"
 import hi from "./hi"
-
-const fallbackLocale = "en-US"
+import ja from "./ja"
+import ko from "./ko"
+import uk from "./uk"
 
 const systemLocales = Localization.getLocales()
 
-const resources = {ar, en, ko, es, fr, ja, hi}
+const resources = {ar, en, ko, es, fr, ja, hi, uk}
 const supportedTags = Object.keys(resources)
 
 // Checks to see if the device locale matches any of the supported locales
@@ -28,7 +27,7 @@ const systemTagMatchesSupportedTags = (deviceTag: string) => {
 }
 
 const pickSupportedLocale: () => Localization.Locale | undefined = () => {
-  return systemLocales.find(locale => systemTagMatchesSupportedTags(locale.languageTag))
+  return systemLocales.find((locale) => systemTagMatchesSupportedTags(locale.languageTag))
 }
 
 const locale = pickSupportedLocale()
@@ -43,13 +42,22 @@ if (locale?.languageTag && locale?.textDirection === "rtl") {
   I18nManager.allowRTL(false)
 }
 
+/** The languages the screens are wholly translated into; the other files are partial, so those languages show English. */
+const SCREEN_LANGUAGES = ["en", "uk"]
+
+/** The screens' language for the person's language (Settings, Speech): its own when wholly translated, else English. */
+export const screenLanguage = (tag: string) => {
+  const primary = tag.split("-")[0].toLowerCase()
+  return SCREEN_LANGUAGES.includes(primary) ? primary : "en"
+}
+
 export const initI18n = async () => {
   i18n.use(initReactI18next)
 
   await i18n.init({
     resources,
-    // lng: locale?.languageTag ?? fallbackLocale,
-    lng: "en", // TODO: setup a ci process for translating text
+    // English until followPreferredLanguage, which the app calls once its settings can be read.
+    lng: "en",
     // This ensures we check the English language for missing keys
     fallbackLng: {
       default: ["en"],
@@ -62,7 +70,6 @@ export const initI18n = async () => {
     // Fall back to showing the key rather than empty string
     returnNull: false,
   })
-
   return i18n
 }
 

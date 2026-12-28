@@ -1,5 +1,4 @@
 import {ComponentType} from "react"
-import {LinearGradient} from "expo-linear-gradient"
 import {
   Pressable,
   PressableProps,
@@ -9,17 +8,15 @@ import {
   ViewStyle,
   View,
 } from "react-native"
+
+import {useAppTheme} from "@/contexts/ThemeContext"
 import type {ThemedStyle, ThemedStyleArray} from "@/theme"
 import {$styles, spacing} from "@/theme"
+
 import {Text, TextProps} from "./Text"
-import {useAppTheme} from "@/utils/useAppTheme"
+import {withUniwind} from "uniwind"
 
-const gradientBorderStyle: ViewStyle = {
-  borderRadius: 30,
-  padding: 2,
-}
-
-type Presets = "default" | "primary" | "secondary" | "accent" | "warning" | "destructive" | "outlined"
+type Presets = "default" | "primary" | "secondary" | "accent" | "warning" | "destructive" | "outlined" | "alternate"
 
 export interface ButtonAccessoryProps {
   style: StyleProp<any>
@@ -27,7 +24,9 @@ export interface ButtonAccessoryProps {
   disabled?: boolean
 }
 
-export interface ButtonProps extends PressableProps {
+export interface ButtonProps extends Omit<PressableProps, "onPress"> {
+  /** The business action shared by touch and native accessibility activation. */
+  onPress?: () => void
   /**
    * Text which is looked up via i18n.
    */
@@ -96,6 +95,25 @@ export interface ButtonProps extends PressableProps {
    * Alignment for button text, either "left" or "center"
    */
   textAlignment?: "left" | "center"
+  /**
+   * Whether the button is compact
+   */
+  compact?: boolean
+
+  /**
+   * Whether the button is flex
+   */
+  flex?: boolean
+
+  /**
+   * Whether the button is flex container
+   */
+  flexContainer?: boolean
+
+  /**
+   * Whether the button is compact icon
+   */
+  compactIcon?: boolean
 }
 
 /**
@@ -112,7 +130,7 @@ export interface ButtonProps extends PressableProps {
  *   onPress={handleButtonPress}
  * />
  */
-export function Button(props: ButtonProps) {
+function OriginalButton(props: ButtonProps) {
   const {
     tx,
     text,
@@ -126,12 +144,17 @@ export function Button(props: ButtonProps) {
     RightAccessory,
     LeftAccessory,
     disabled,
+    onPress,
+    onAccessibilityTap,
     disabledStyle: $disabledViewStyleOverride,
-    accessoryAlignment = "start",
+    compact = false,
+    flex = false,
+    flexContainer = false,
+    compactIcon = false,
     ...rest
   } = props
 
-  const {themed, theme} = useAppTheme()
+  const {themed} = useAppTheme()
 
   const preset: Presets = props.preset ?? "default"
   /**
@@ -142,9 +165,13 @@ export function Button(props: ButtonProps) {
   function $viewStyle({pressed}: PressableStateCallbackType): StyleProp<ViewStyle> {
     return [
       themed($viewPresets[preset]),
-      $viewStyleOverride,
       !!pressed && themed([$pressedViewPresets[preset], $pressedViewStyleOverride]),
-      !!disabled && $disabledViewStyleOverride,
+      !!flex && {flex: 1},
+      (!!compact || !!compactIcon) && themed($compactViewStyle),
+      !!compactIcon && themed($compactIconStyle),
+      !!disabled && $disabledViewStyle,
+      !!disabled && themed($disabledViewStyleOverride),
+      themed($viewStyleOverride),
     ]
   }
   /**
@@ -158,6 +185,7 @@ export function Button(props: ButtonProps) {
       $textStyleOverride,
       !!pressed && themed([$pressedTextPresets[preset], $pressedTextStyleOverride]),
       !!disabled && $disabledTextStyleOverride,
+      !!compact && $compactTextStyle,
     ]
   }
 
@@ -167,25 +195,37 @@ export function Button(props: ButtonProps) {
       accessibilityRole="button"
       accessibilityState={{disabled: !!disabled}}
       {...rest}
+      onPress={onPress}
+      onAccessibilityTap={() => {
+        if (!disabled) (onAccessibilityTap ?? onPress)?.()
+      }}
       disabled={disabled}>
-      {state => (
-        <View style={{flex: 1, position: "relative", justifyContent: "center"}}>
+      {(state) => (
+        <View
+          style={[
+            {flexDirection: "row", flexShrink: 1, alignItems: "center", justifyContent: "center"},
+            flexContainer && {flex: 1},
+          ]}>
           {!!LeftAccessory && (
-            <View style={{marginLeft: spacing.xxs, position: "absolute", left: 0}}>
+            <View style={{marginEnd: 8, flexShrink: 0}}>
               <LeftAccessory style={$leftAccessoryStyle} pressableState={state} disabled={disabled} />
             </View>
           )}
 
-          <Text
-            tx={tx}
-            text={text}
-            txOptions={txOptions}
-            style={[$textStyle(state), {textAlign: props.textAlignment === "left" ? "left" : "center"}]}>
-            {children}
-          </Text>
+          {!tx && !text && children ? (
+            children
+          ) : (
+            <Text
+              tx={tx}
+              text={text}
+              txOptions={txOptions}
+              style={[$textStyle(state), {textAlign: props.textAlignment === "left" ? "left" : "center"}]}>
+              {children}
+            </Text>
+          )}
 
           {!!RightAccessory && (
-            <View style={{position: "absolute", right: 0}}>
+            <View style={{marginStart: 8, flexShrink: 0}}>
               <RightAccessory style={$rightAccessoryStyle} pressableState={state} disabled={disabled} />
             </View>
           )}
@@ -195,36 +235,56 @@ export function Button(props: ButtonProps) {
   )
 }
 
+export const Button = withUniwind(OriginalButton)
+
 const $baseViewStyle: ThemedStyle<ViewStyle> = ({spacing, colors, isDark}) => ({
   minHeight: 44,
-  borderRadius: 30,
+  borderRadius: 50,
   justifyContent: "center",
   alignItems: "center",
-  paddingVertical: spacing.sm,
-  paddingHorizontal: spacing.sm,
+  paddingVertical: spacing.s3,
+  paddingHorizontal: spacing.s3,
   overflow: "hidden",
   // Add subtle border for light theme
   borderWidth: isDark ? 0 : 1,
   borderColor: isDark ? undefined : colors.border,
 })
 
-const $baseTextStyle: ThemedStyle<TextStyle> = ({typography, colors}) => ({
-  fontSize: 16,
-  lineHeight: 20,
+const $compactViewStyle: StyleProp<ViewStyle> = {
+  minHeight: 0,
+  // maxHeight: 36,
+  paddingVertical: spacing.s2,
+  paddingHorizontal: spacing.s4,
+} as ViewStyle
+
+const $compactIconStyle: StyleProp<ViewStyle> = {
+  // maxWidth: 36,
+  paddingHorizontal: spacing.s2,
+  aspectRatio: 1,
+} as ViewStyle
+
+const $baseTextStyle: ThemedStyle<TextStyle> = ({colors}) => ({
+  fontSize: 14,
   textAlign: "center",
+  textAlignVertical: "center",
   flexShrink: 1,
   flexGrow: 0,
   zIndex: 2,
-  color: colors.textAlt,
+  fontWeight: 500,
+  color: colors.primary_foreground,
 })
 
+const $compactTextStyle: StyleProp<TextStyle> = {
+  fontSize: 14,
+} as TextStyle
+
 const $rightAccessoryStyle: ThemedStyle<ViewStyle> = ({spacing, colors}) => ({
-  marginStart: spacing.xs,
+  marginStart: spacing.s2,
   zIndex: 1,
   color: colors.textAlt,
 })
 const $leftAccessoryStyle: ThemedStyle<ViewStyle> = ({spacing, colors}) => ({
-  marginEnd: spacing.xs,
+  marginEnd: spacing.s2,
   zIndex: 1,
   color: colors.textAlt,
 })
@@ -234,21 +294,28 @@ const $viewPresets: Record<Presets, ThemedStyleArray<ViewStyle>> = {
     $styles.row,
     $baseViewStyle,
     ({colors}) => ({
-      backgroundColor: colors.primary,
+      backgroundColor: colors.secondary_foreground,
     }),
   ],
   primary: [
     $styles.row,
     $baseViewStyle,
     ({colors}) => ({
-      backgroundColor: colors.primary,
+      backgroundColor: colors.secondary_foreground,
     }),
   ],
   secondary: [
     $styles.row,
     $baseViewStyle,
     ({colors}) => ({
-      backgroundColor: colors.secondary,
+      backgroundColor: colors.primary_foreground,
+    }),
+  ],
+  alternate: [
+    $styles.row,
+    $baseViewStyle,
+    ({colors}) => ({
+      backgroundColor: colors.background,
     }),
   ],
   accent: [
@@ -262,7 +329,7 @@ const $viewPresets: Record<Presets, ThemedStyleArray<ViewStyle>> = {
     $styles.row,
     $baseViewStyle,
     ({colors}) => ({
-      backgroundColor: colors.accent,
+      backgroundColor: colors.warning,
     }),
   ],
   destructive: [
@@ -286,10 +353,11 @@ const $viewPresets: Record<Presets, ThemedStyleArray<ViewStyle>> = {
 const $textPresets: Record<Presets, ThemedStyleArray<TextStyle>> = {
   default: [$baseTextStyle],
   primary: [$baseTextStyle],
-  secondary: [$baseTextStyle],
+  secondary: [$baseTextStyle, ({colors}) => ({color: colors.secondary_foreground})],
+  alternate: [$baseTextStyle, ({colors}) => ({color: colors.secondary_foreground})],
   accent: [$baseTextStyle],
-  warning: [$baseTextStyle, ({colors}) => ({color: colors.palette.accent100})],
-  destructive: [$baseTextStyle, ({colors}) => ({color: colors.palette.angry600})],
+  warning: [$baseTextStyle, ({colors}) => ({color: colors.secondary_foreground})],
+  destructive: [$baseTextStyle],
   outlined: [$baseTextStyle, ({colors}) => ({color: colors.text})],
 }
 
@@ -297,13 +365,18 @@ const $pressedViewPresets: Record<Presets, ThemedStyle<ViewStyle>> = {
   default: ({colors}) => ({backgroundColor: colors.palette.transparent, borderColor: colors.border}),
   primary: ({colors}) => ({backgroundColor: colors.palette.transparent, borderColor: colors.border}),
   secondary: ({colors}) => ({backgroundColor: colors.palette.transparent, borderColor: colors.border}),
+  alternate: ({colors}) => ({backgroundColor: colors.palette.transparent, borderColor: colors.border}),
   accent: ({colors}) => ({backgroundColor: colors.palette.transparent, borderColor: colors.border}),
   warning: ({colors}) => ({backgroundColor: colors.palette.transparent, borderColor: colors.border}),
   destructive: ({colors}) => ({backgroundColor: colors.palette.transparent, borderColor: colors.border}),
   outlined: ({colors}) => ({backgroundColor: colors.palette.transparent, borderColor: colors.border}),
 }
 
-const $pressedTextPresets: Record<Presets, ThemedStyle<ViewStyle>> = {
+const $disabledViewStyle: ViewStyle = {
+  opacity: 0.4,
+}
+
+const $pressedTextPresets: Record<Presets, ThemedStyle<TextStyle>> = {
   default: () => ({opacity: 0.9}),
   primary: () => ({opacity: 0.9}),
   secondary: () => ({opacity: 0.9}),
@@ -311,4 +384,5 @@ const $pressedTextPresets: Record<Presets, ThemedStyle<ViewStyle>> = {
   warning: () => ({opacity: 0.9}),
   destructive: () => ({opacity: 0.9}),
   outlined: () => ({opacity: 0.9}),
+  alternate: () => ({opacity: 0.9}),
 }

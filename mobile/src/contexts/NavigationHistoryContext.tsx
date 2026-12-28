@@ -1,187 +1,201 @@
-import React, {createContext, useCallback, useContext, useEffect, useRef, useState} from "react"
-import {useFocusEffect, usePathname, useSegments} from "expo-router"
-import {router} from "expo-router"
-import {BackHandler} from "react-native"
+import {useFocusEffect, useNavigation} from "expo-router"
+import {useCallback} from "react"
+import {Platform} from "react-native"
+import {CommonActions} from "@react-navigation/native"
 
-export type NavigationHistoryPush = (path: string, params?: any) => Promise<void>
-export type NavigationHistoryReplace = (path: string, params?: any) => Promise<void>
-export type NavigationHistoryGoBack = () => void
+import {useNavigationStore} from "@/stores/navigation"
 
-export type NavObject = {
-  push: NavigationHistoryPush
-  replace: NavigationHistoryReplace
-  goBack: NavigationHistoryGoBack
-  setPendingRoute: (route: string) => void
-  getPendingRoute: () => string | null
-  navigate: (path: string, params?: any) => void
-}
+// screens that call this function will prevent the back button from being pressed:
+// Only the iOS beforeRemove listener passes an event, while the screen is already being
+// removed. A handler that gets one must not goBack() again: expo-router runs that call
+// after the removal, so it would pop the screen underneath too.
+export type PreventBackEvent = {actionType: string}
 
-interface NavigationHistoryContextType {
-  goBack: () => void
-  getHistory: () => string[]
-  clearHistory: () => void
-  push: (path: string, params?: any) => Promise<void>
-  replace: (path: string, params?: any) => Promise<void>
-  setPendingRoute: (route: string | null) => void
-  getPendingRoute: () => string | null
-  navigate: (path: string, params?: any) => void
-  clearHistoryAndGoHome: () => void
-}
+export const focusEffectPreventBack = (backFn?: (event?: PreventBackEvent) => void, iosDontPreventBack?: boolean) => {
+  const incPreventBack = useNavigationStore((s) => s.incPreventBack)
+  const decPreventBack = useNavigationStore((s) => s.decPreventBack)
+  const setAndroidBackFn = useNavigationStore((s) => s.setAndroidBackFn)
+  const navigation = useNavigation()
 
-const NavigationHistoryContext = createContext<NavigationHistoryContextType | undefined>(undefined)
+  // hook into the back button on ios (skip if iosDontPreventBack — let native gesture handle it):
+  if (Platform.OS === "ios") {
+    useFocusEffect(
+      useCallback(() => {
+        const unsubscribe = navigation.addListener("beforeRemove", (e: any) => {
+          backFn?.({actionType: e?.data?.action?.type ?? ""})
+        })
+        return () => {
+          unsubscribe()
+        }
+      }, [backFn]),
+    )
+  }
 
-export function NavigationHistoryProvider({children}: {children: React.ReactNode}) {
-  const historyRef = useRef<string[]>([])
-  const historyParamsRef = useRef<any[]>([])
-
-  const pathname = usePathname()
-  const segments = useSegments()
-  // const [pendingRoute, setPendingRouteNonClashingName] = useState<string | null>(null)
-  const pendingRoute = useRef<string | null>(null)
-
-  useEffect(() => {
-    // Add current path to history if it's different from the last entry
-    const lastPath = historyRef.current[historyRef.current.length - 1]
-    if (pathname !== lastPath) {
-      historyRef.current.push(pathname)
-
-      // Keep history limited to prevent memory issues (keep last 20 entries)
-      if (historyRef.current.length > 20) {
-        historyRef.current = historyRef.current.slice(-20)
-      }
-    }
-  }, [pathname])
+  // don't prevent back on ios if iosDontPreventBack is true:
+  if (iosDontPreventBack && Platform.OS === "ios") {
+    return
+  }
 
   useFocusEffect(
     useCallback(() => {
-      const onBackPress = () => {
-        // Skip for app settings and webview - they handle their own back navigation
-        if (pathname === "/applet/settings" || pathname === "/applet/webview") {
-          return false // Let the screen's handler execute
-        }
-
-        if (segments.length > 0 && segments[0] != "(tabs)") {
-          goBack()
-        }
-        return true
+      incPreventBack()
+      if (backFn) {
+        setAndroidBackFn(() => backFn())
       }
-
-      BackHandler.addEventListener("hardwareBackPress", onBackPress)
-
-      return () => BackHandler.removeEventListener("hardwareBackPress", onBackPress)
-    }, [pathname, segments]),
-  )
-
-  const goBack = () => {
-    console.info("NavHistory: goBack()")
-    const history = historyRef.current
-
-    // Remove current path
-    history.pop()
-    historyParamsRef.current.pop()
-
-    // Get previous path
-    const previousPath = history[history.length - 1]
-    const previousParams = historyParamsRef.current[historyParamsRef.current.length - 1]
-
-    console.info(`NavHistory: going back to: ${previousPath}`)
-    // if (previousPath) {
-    //   // Fallback to direct navigation if router.back() fails
-    //   // router.replace({pathname: previousPath as any, params: previousParams as any})
-    // } else if (router.canGoBack()) {
-    //   router.back()
-    // } else {
-    //   // Ultimate fallback to home tab
-    //   router.replace("/(tabs)/home")
-    // }
-    if (router.canGoBack()) {
-      router.back()
-    }
-  }
-
-  const push = (path: string, params?: any): Promise<void> => {
-    console.info("NavHistory: push()", path)
-    // if the path is the same as the last path, don't add it to the history
-    if (historyRef.current[historyRef.current.length - 1] === path) {
-      return Promise.resolve()
-    }
-
-    historyRef.current.push(path)
-    historyParamsRef.current.push(params)
-
-    router.push({pathname: path as any, params: params as any})
-    return Promise.resolve()
-  }
-
-  const replace = (path: string, params?: any): Promise<void> => {
-    console.info("NavHistory: replace()", path)
-    historyRef.current.pop()
-    historyParamsRef.current.pop()
-    historyRef.current.push(path)
-    historyParamsRef.current.push(params)
-    const result = router.replace({pathname: path as any, params: params as any})
-    return result || Promise.resolve()
-  }
-
-  const getHistory = () => {
-    return [...historyRef.current]
-  }
-
-  const clearHistory = () => {
-    console.info("NavHistory: clearHistory()")
-    historyRef.current = []
-    historyParamsRef.current = []
-  }
-
-  const setPendingRoute = (route: string | null) => {
-    console.info("NavHistory: setPendingRoute()", route)
-    // setPendingRouteNonClashingName(route)
-    pendingRoute.current = route
-  }
-
-  const getPendingRoute = () => {
-    return pendingRoute.current
-  }
-
-  const navigate = (path: string, params?: any) => {
-    console.info("NavHistory: navigate()", path)
-    router.navigate({pathname: path as any, params: params as any})
-  }
-
-  const clearHistoryAndGoHome = () => {
-    console.info("NavHistory: clearHistoryAndGoHome()")
-    historyRef.current = []
-    historyParamsRef.current = []
-    try {
-      router.dismissAll()
-    } catch (error) {
-      console.error("NavHistory: clearHistoryAndGoHome() error", error)
-    }
-    router.replace("/(tabs)/home")
-  }
-
-  return (
-    <NavigationHistoryContext.Provider
-      value={{
-        goBack,
-        getHistory,
-        clearHistory,
-        push,
-        replace,
-        setPendingRoute,
-        getPendingRoute,
-        navigate,
-        clearHistoryAndGoHome,
-      }}>
-      {children}
-    </NavigationHistoryContext.Provider>
+      return () => {
+        decPreventBack()
+      }
+    }, [incPreventBack, decPreventBack, backFn]),
   )
 }
 
-export function useNavigationHistory() {
-  const context = useContext(NavigationHistoryContext)
-  if (context === undefined) {
-    throw new Error("useNavigationHistory must be used within a NavigationHistoryProvider")
-  }
-  return context
+// Stable identity so focusEffectPreventBack's focus effect (keyed on backFn)
+// runs once per focus instead of on every render of the locked screen.
+const noopBack = () => {}
+
+/**
+ * Hard-locks a one-way screen: no back gesture, no hardware back, no inherited
+ * back handler. Use it on screens that deliberately render no back affordance
+ * at all and that strand the user if they are left mid-flow (Mentra Live OTA).
+ *
+ * focusEffectPreventBack() on its own leaves two ways out:
+ *
+ *  - Android: `androidBackFn` is a single global slot that decPreventBack only
+ *    clears once the prevent-back count reaches zero. A screen we were pushed
+ *    on top of (any capsule host) is still holding that slot when it blurs, and
+ *    NavigationHost runs whatever is in it on hardware/gesture back — which
+ *    pops us off this screen. Claiming the slot with a no-op closes that path.
+ *  - iOS: the stack's `gestureEnabled` is a navigator-wide default of
+ *    `forceGestureEnabled || !preventBack`, so anything still holding
+ *    `forceGestureEnabled` (a miniapp host mid-teardown) re-enables the edge
+ *    swipe for every screen. A per-screen option beats the navigator default
+ *    and cannot be turned back on from elsewhere.
+ */
+export const focusEffectLockScreen = () => {
+  const navigation = useNavigation()
+
+  focusEffectPreventBack(noopBack)
+
+  useFocusEffect(
+    useCallback(() => {
+      // expo-router types useNavigation() against the generic navigator, which
+      // doesn't surface the native stack's gestureEnabled option.
+      const setGesture = navigation.setOptions as (options: {gestureEnabled?: boolean}) => void
+      setGesture({gestureEnabled: false})
+      return () => setGesture({gestureEnabled: undefined})
+    }, [navigation]),
+  )
+
+  // Backstop for a back action dispatched in JS rather than by the gesture.
+  // Only GO_BACK/POP are blocked: a locked screen still has to be able to leave
+  // through its own controls, and those go out as REPLACE/POP_TO_TOP/POP_TO
+  // (goBack() is never one of the exits). Blocking removal outright would
+  // strand the user on the screen for good.
+  useFocusEffect(
+    useCallback(
+      () =>
+        navigation.addListener("beforeRemove", (event: any) => {
+          const actionType = event?.data?.action?.type ?? ""
+          if (actionType === "GO_BACK" || actionType === "POP") {
+            event.preventDefault()
+          }
+        }),
+      [navigation],
+    ),
+  )
+}
+
+export function usePushUnder() {
+  const navigation = useNavigation()
+
+  return useCallback(
+    (path: string, params?: any) => {
+      console.info("NAV: pushUnder()", path)
+      const {history, historyParams} = useNavigationStore.getState()
+
+      const currentIndex = history.length - 1
+      const currentPath = history[currentIndex]
+      const currentParams = historyParams[currentIndex]
+
+      // Build routes WITHOUT the current one
+      const previousRoutes = history.slice(0, -1).map((p, i) => ({
+        name: p,
+        params: historyParams[i],
+      }))
+
+      const newRoutes = [
+        ...previousRoutes,
+        {name: path, params}, // new "under" route
+        {name: currentPath, params: currentParams}, // current screen stays on top
+      ]
+
+      navigation.dispatch(
+        CommonActions.reset({
+          index: newRoutes.length - 1,
+          routes: newRoutes,
+        }),
+      )
+
+      // insert new path right before current in history
+      const newHistory = [...history]
+      const newHistoryParams = [...historyParams]
+      newHistory.splice(currentIndex, 0, path)
+      newHistoryParams.splice(currentIndex, 0, params)
+      useNavigationStore.setState({
+        history: newHistory,
+        historyParams: newHistoryParams,
+      })
+    },
+    [navigation],
+  )
+}
+
+export function usePushPrevious() {
+  const pushUnder = usePushUnder()
+
+  return useCallback(
+    (index: number = 0) => {
+      console.info("NAV: pushPrevious()")
+      const {history, historyParams, clearHistoryAndGoHome, push} = useNavigationStore.getState()
+
+      const last = index + 2
+      const lastRouteIndex = history.length - last
+      const lastRoute = history[lastRouteIndex]
+      const lastRouteParams = historyParams[lastRouteIndex]
+
+      // build routes without the last n routes
+      const n = index + 2
+      let updatedRoutes = history.slice(0, -n)
+      let updatedRoutesParams = historyParams.slice(0, -n)
+
+      // re-add the soon-to-be-current route
+      updatedRoutes.push(lastRoute)
+      updatedRoutesParams.push(lastRouteParams)
+
+      clearHistoryAndGoHome()
+
+      if (lastRoute === "/home") return
+
+      if (updatedRoutes[0] === "/home") {
+        updatedRoutes.shift()
+        updatedRoutesParams.shift()
+      }
+
+      updatedRoutes.reverse()
+      updatedRoutesParams.reverse()
+      console.log("NAV: updatedRoutes", updatedRoutes)
+      console.log("NAV: updatedRoutesParams", updatedRoutesParams)
+
+      // inline pushList logic
+      const first = updatedRoutes.shift()!
+      const firstParams = updatedRoutesParams.shift()
+      push(first, firstParams)
+
+      // pushUnder the rest in reverse order (already reversed above, so iterate backward)
+      for (let i = updatedRoutes.length - 1; i >= 0; i--) {
+        pushUnder(updatedRoutes[i], updatedRoutesParams[i])
+      }
+    },
+    [pushUnder],
+  )
 }

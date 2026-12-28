@@ -1,21 +1,20 @@
-import React, {useEffect} from "react"
-import {View, ViewStyle, TextStyle} from "react-native"
-import {router, useLocalSearchParams} from "expo-router"
-import {useAppTheme} from "@/utils/useAppTheme"
-import {Screen, Header, Text, Button} from "@/components/ignite"
-import {ThemedStyle} from "@/theme"
-import Icon from "react-native-vector-icons/FontAwesome"
-import {useNavigationHistory} from "@/contexts/NavigationHistoryContext"
+import {engine} from "@mentra/engine"
+import {useLocalSearchParams} from "expo-router"
+import {useEffect} from "react"
+import {View} from "react-native"
 import Animated, {useAnimatedStyle, useSharedValue, withTiming} from "react-native-reanimated"
-import bridge from "@/bridge/MantleBridge"
-import {translate} from "@/i18n/translate"
+
+import {Screen, Header, Text, Button, Icon} from "@/components/ignite"
+import {useAppTheme} from "@/contexts/ThemeContext"
+import {useNavigationStore} from "@/stores/navigation"
 import {TxKeyPath} from "@/i18n"
+import {translate} from "@/i18n/translate"
 
 export default function PairingFailureScreen() {
-  const {themed, theme} = useAppTheme()
-  const {clearHistory, replace, clearHistoryAndGoHome} = useNavigationHistory()
+  const {theme} = useAppTheme()
+  const {clearHistoryAndGoHome, push} = useNavigationStore.getState()
 
-  const {error, glassesModelName}: {error: string; glassesModelName?: string} = useLocalSearchParams()
+  const {error, deviceModel}: {error: string; deviceModel?: string} = useLocalSearchParams()
 
   const fadeInOpacity = useSharedValue(0)
   const slideUpTranslate = useSharedValue(50)
@@ -31,122 +30,58 @@ export default function PairingFailureScreen() {
   }, [])
 
   const handleRetry = () => {
-    bridge.sendForgetSmartGlasses()
-    clearHistory()
-    replace("/pairing/select-glasses-model")
+    // Clears the failed attempt; a pre-existing pairing (re-pair) is preserved.
+    void engine.pairing.abandonAttempt().catch((error) => {
+      console.warn("Pairing retry cleanup failed:", error)
+    })
+    clearHistoryAndGoHome()
+    push("/pairing/select-glasses-model")
   }
 
   const handleGoHome = () => {
     clearHistoryAndGoHome()
   }
 
+  const routeDeviceModel = Array.isArray(deviceModel) ? deviceModel[0] : deviceModel
+
   return (
-    <Screen preset="fixed" style={themed($screen)}>
+    <Screen preset="scroll" className="" safeAreaEdges={["top", "bottom"]}>
       <Header />
 
-      <Animated.View style={[themed($container), animatedContainerStyle]}>
-        <View style={themed($iconContainer)}>
-          <Icon name="exclamation-circle" size={80} color={theme.colors.error} />
+      <Animated.View style={animatedContainerStyle} className="flex-1 items-center justify-center px-4">
+        <View
+          className="p-6 rounded-[130px] mb-8 w-[130px] h-[130px] items-center justify-center"
+          style={{backgroundColor: theme.colors.errorBackground || theme.colors.palette.angry100}}>
+          <Icon name="exclamation-circle" size={80} color={theme.colors.chart_5} />
         </View>
-
-        <Text tx="pairing:pairingFailed" preset="heading" style={themed($title)} />
 
         <Text
-          text={translate(error as TxKeyPath, {glassesModel: glassesModelName || "glasses"})}
-          preset="default"
-          style={themed($description)}
+          tx="pairing:pairingFailed"
+          preset="heading"
+          className="text-[28px] font-bold mb-4 text-center text-text"
         />
 
-        <View style={themed($buttonContainer)}>
-          <Button tx="pairing:tryAgain" preset="filled" onPress={handleRetry} style={themed($button)} />
+        <Text
+          text={translate(error as TxKeyPath, {glassesModel: routeDeviceModel || "glasses"})}
+          preset="default"
+          className="text-[16px] mb-12 leading-6 px-4 text-text-dim text-center"
+        />
 
-          <Button
-            tx="pairing:goHome"
-            preset="filled"
-            onPress={handleGoHome}
-            style={[themed($button), themed($secondaryButton)]}
-          />
+        <View className="w-full gap-3 flex-grow items-end justify-end">
+          <Button tx="common:tryAgain" preset="primary" onPress={handleRetry} className="w-full" />
+
+          <Button tx="pairing:goHome" preset="alternate" onPress={handleGoHome} className="w-full" />
         </View>
 
-        {/* <View style={themed($helpContainer)}>
+        {/* <View className="flex-row items-center mt-8">
           <Icon name="info-circle" size={16} color={theme.colors.textDim} />
           <Text
             text="Make sure your glasses are powered on and in pairing mode"
             preset="formHelper"
-            style={themed($helpText)}
+            className="ml-2 text-xs text-text-dim"
           />
         </View> */}
       </Animated.View>
     </Screen>
   )
 }
-
-const $screen: ThemedStyle<ViewStyle> = ({spacing}) => ({
-  paddingHorizontal: spacing.md,
-})
-
-const $container: ThemedStyle<ViewStyle> = ({spacing}) => ({
-  flex: 1,
-  alignItems: "center",
-  justifyContent: "center",
-  paddingHorizontal: spacing.md,
-})
-
-const $iconContainer: ThemedStyle<ViewStyle> = ({colors, spacing}) => ({
-  padding: spacing.lg,
-  borderRadius: 130,
-  backgroundColor: colors.errorBackground || colors.palette.angry100,
-  marginBottom: spacing.xl,
-  width: 130,
-  height: 130,
-  alignItems: "center",
-  justifyContent: "center",
-})
-
-const $title: ThemedStyle<TextStyle> = ({colors, spacing}) => ({
-  fontSize: 28,
-  fontWeight: "bold",
-  marginBottom: spacing.md,
-  textAlign: "center",
-  color: colors.text,
-})
-
-const $description: ThemedStyle<TextStyle> = ({colors, spacing}) => ({
-  fontSize: 16,
-  textAlign: "center",
-  marginBottom: spacing.xxl,
-  lineHeight: 24,
-  paddingHorizontal: spacing.md,
-  color: colors.textDim,
-})
-
-const $buttonContainer: ThemedStyle<ViewStyle> = ({spacing}) => ({
-  width: "100%",
-  paddingHorizontal: spacing.md,
-  gap: spacing.sm,
-})
-
-const $button: ThemedStyle<ViewStyle> = () => ({
-  width: "100%",
-})
-
-const $secondaryButton: ThemedStyle<ViewStyle> = ({colors}) => ({
-  backgroundColor: colors.palette.neutral600,
-  borderWidth: 1,
-  borderColor: colors.border,
-})
-
-const $helpContainer: ThemedStyle<ViewStyle> = ({spacing}) => ({
-  flexDirection: "row",
-  alignItems: "center",
-  marginTop: spacing.xxl,
-  paddingHorizontal: spacing.lg,
-  gap: spacing.xs,
-})
-
-const $helpText: ThemedStyle<TextStyle> = ({colors}) => ({
-  flex: 1,
-  fontSize: 13,
-  textAlign: "center",
-  color: colors.textDim,
-})
